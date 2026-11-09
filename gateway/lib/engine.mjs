@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 
 export const SCHEMA = process.env.SCHEMA ?? `${homedir()}/bitcoin-desktop/schema`;
 
-export async function loadEngine({ network, activationHeight = 0, headline = '' } = {}) {
+export async function loadEngine({ network, activationHeight = 0, headline = '', genesis = null } = {}) {
   const { createKernel } = await import(`${SCHEMA}/codec/kernel.js`);
   const { knotsBlake2b } = await import(`${SCHEMA}/codec/overlays/knots-blake2b.js`);
   const pow = await import(`${SCHEMA}/codec/pow/knots-header-v2.js`);
@@ -18,6 +18,17 @@ export async function loadEngine({ network, activationHeight = 0, headline = '' 
       '@id': 'btc:regtest-blake2b', '@type': 'btc:NetworkParams', extends: 'btc:regtest', label: 'regtest-blake2b', name: 'regtest-blake2b',
       powHash: 'knots:blake2b-v2', structVariants: { 'btc:BlockHeader': [{ when: { field: 'version', bit: 31 }, struct: 'knots:BlockHeaderV2' }] },
       blake2bHeight: activationHeight, blake2bHeadline: headline, rdtsExpiryTime: 4102444800,
+    }] } });
+  }
+  // Testnet 5 (BIP 95): testnet4's layout with a ~1,000,000 difficulty floor, no 20-minute exception and
+  // BIP 54 (consensus cleanup) from the first block. Its genesis is mined at launch: --genesis <hash>.
+  if (network === 'btc:testnet5') {
+    overlays.push({ graph: { '@graph': [{
+      '@id': 'btc:testnet5', '@type': 'btc:NetworkParams', extends: 'btc:testnet4', label: 'testnet5', name: 'testnet5',
+      comment: 'Testnet 5 (BIP 95): a raised minimum difficulty, no minimum-difficulty exception, BIP 54 enforced from block 1.',
+      magic: '46495645', port: 18353, powLimit: '0000000000000fffff' + '00'.repeat(23),
+      allowMinDifficultyBlocks: false, maxTimewarp: 7200, consensusCleanupHeight: 0,
+      ...(genesis ? { genesisHash: genesis } : {}),
     }] } });
   }
   const k = createKernel({
