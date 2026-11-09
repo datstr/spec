@@ -1,5 +1,8 @@
 // Build a block the datstr way from a getblocktemplate result: SPEC.md section 6.
-export function buildBlock({ k, hash, template: t, payScripts, worker = '00'.repeat(32), parentsRoot = '00'.repeat(32), split }) {
+// form: what follows the BIP34 height push in the scriptSig, the input's sequence and the lockTime,
+// from the chain's work profile (lib/work.mjs); the defaults are the BLAKE2b gateway's original coinbase.
+export function buildBlock({ k, hash, template: t, payScripts, worker = '00'.repeat(32), parentsRoot = '00'.repeat(32), split, form = {} }) {
+  const { scriptSigTail = '0400000000', sequence = 0xffffffff, lockTime = 0 } = form;
   const { taggedHash, hexToBytes, bytesToHex } = hash;
   const txs = t.transactions.map((x) => k.codec.decode('Transaction', x.data));
   const txids = t.transactions.map((x) => x.txid);
@@ -16,13 +19,13 @@ export function buildBlock({ k, hash, template: t, payScripts, worker = '00'.rep
   const commitment = bytesToHex(taggedHash('datstr/share', hexToBytes(worker + parentsRoot)));
   outputs.push({ value: 0, scriptPubKey: '6a20' + commitment }); // OP_RETURN <32 bytes>, last
   const heightPush = (h) => { const out = []; let n = h; while (n > 0) { out.push(n & 0xff); n >>>= 8; } if (out.length && out[out.length - 1] & 0x80) out.push(0); return bytesToHex(Uint8Array.from([out.length, ...out])); };
-  const scriptSig = heightPush(t.height) + '0400000000'; // BIP34 height, then a 4-byte push of zeros
+  const scriptSig = heightPush(t.height) + scriptSigTail; // BIP34 height, then the profile's tail (BLAKE2b: a 4-byte push of zeros)
   const coinbase = {
     version: 2,
-    inputs: [{ prevout: { txid: '00'.repeat(32), vout: 0xffffffff }, scriptSig, sequence: 0xffffffff }],
+    inputs: [{ prevout: { txid: '00'.repeat(32), vout: 0xffffffff }, scriptSig, sequence }],
     outputs,
     witness: t.default_witness_commitment ? [['00'.repeat(32)]] : undefined,
-    lockTime: 0,
+    lockTime,
   };
   const cbTxid = k.codec.txid(coinbase);
   const header = {

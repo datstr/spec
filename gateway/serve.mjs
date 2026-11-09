@@ -40,6 +40,7 @@ import { fileURLToPath } from 'node:url';
 import { makeRpc } from './lib/rpc.mjs';
 import { loadEngine } from './lib/engine.mjs';
 import { buildBlock } from './lib/block.mjs';
+import { workProfile } from './lib/work.mjs';
 import { targetForDifficulty, difficultyOfTarget, meets } from './lib/target.mjs';
 import { difficultyOf } from './lib/split.mjs';
 import { StratumServer } from './stratum.mjs';
@@ -56,7 +57,6 @@ import { execSync } from 'node:child_process';
 
 const args = Object.fromEntries(process.argv.slice(2).map((a, i, all) => a.startsWith('--') ? [a.slice(2), all[i + 1] === undefined || all[i + 1].startsWith('--') ? true : all[i + 1]] : []).filter(Boolean));
 const NETWORK = args.network ?? 'btc:testnet4-blake2b';
-const RULES = ['segwit', 'blake2b'];
 const DIFF = Number(args.diff ?? 1), POLL = Number(args.poll ?? 2) * 1000, REFRESH = Number(args.refresh ?? 30) * 1000;
 const STOP = args['stop-height'] ? Number(args['stop-height']) : Infinity;
 const WINDOW = args['window'] != null ? Number(args['window']) : null;
@@ -64,8 +64,11 @@ const MIN_BITS = args['min-bits'] ? String(args['min-bits']).toLowerCase() : nul
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 const rpc = await makeRpc(args.conf ?? '~/knots-testnet4/bitcoin.conf', NETWORK);
-const { k, pow, hash, script } = await loadEngine({ network: NETWORK, activationHeight: Number(args.activation ?? 0), headline: args.headline ?? '' });
+const { k, pow, hash, script } = await loadEngine({ network: NETWORK, activationHeight: Number(args.activation ?? 0), headline: args.headline ?? ''});
 const { hexToBytes, bytesToHex, taggedHash } = hash;
+// the chain's work (template rules, coinbase form, header, stratum dialect, share check) comes from the kernel's network parameters
+const PROFILE = workProfile({ k, hash, pow });
+const RULES = PROFILE.rules;
 const payAddrs = (args.pay ?? (await readFile(`${homedir()}/knots-testnet4/miner-addresses.txt`, 'utf8')).trim().split('\n')[0]).split(',').map((s) => s.trim());
 const payScripts = payAddrs.map((a) => { const s = script.addressToScript(a, k.params); if (!s) throw new Error(`bad address for ${NETWORK}: ${a}`); return s; });
 const VARDIFF = args.vardiff === 'off' ? null : { targetSeconds: Number(args['vardiff-target'] ?? 10), min: Number(args['vardiff-min'] ?? 0.0001), max: Number(args['vardiff-max'] ?? 1e6) };
@@ -199,20 +202,20 @@ function makeJob(t) {
   // an empty split (the window has no shares yet) says: pay your own master alone, and the
   // share still names the split, so it is credited and the window fills
   const split = sp && sp.outputs.length ? scaleSplit(sp.outputs, t.coinbasevalue) : null;
-  const prevHidden = taggedHash('Bitcoin prevblock header, hashed', hexToBytes(t.previousblockhash)); prevHidden.fill(0, 0, 6);
   const variants = new Map(); // identity pubkey → the block for that identity: the commitment output differs, and solo pays it
   const build = (id) => {
     if (!variants.has(id.pubkey)) {
-      const b = buildBlock({ k, hash, template: t, payScripts: [id.payout], worker: id.pubkey, split });
-      const d = pow.hashHeaderV2Detailed(b.header);
-      variants.set(id.pubkey, { identity: id, block: b, header: b.header, coinb1: '000000' + d.h2, prevHidden: bytesToHex(prevHidden), bits: t.bits, ntimeField: '00'.repeat(8), branches: coinbaseBranches([b.cbTxid, ...t.transactions.map((x) => x.txid)]) });
+      const b = buildBlock({ k, hash, template: t, payScripts: [id.payout], worker: id.pubkey, split, form: PROFILE.coinbase(t) });
+      const branches = coinbaseBranches([b.cbTxid, ...t.transactions.map((x) => x.txid)]);
+      const made = PROFILE.make(b, t, branches); b.header = made.header;
+      variants.set(id.pubkey, { identity: id, block: b, branches, ...made });
     }
     return variants.get(id.pubkey);
   };
   const base = build(gatewayIdentity);
   return {
     id: (++jobSeq).toString(16).padStart(8, '0'), height: t.height, prev: t.previousblockhash, template: t, block: base.block,
-    prevHidden: base.prevHidden, coinb1: base.coinb1, bits: t.bits, ntimeField: '00'.repeat(8),
+    prevHidden: base.prevHidden, coinb1: base.coinb1, bits: t.bits, ntimeField: '00'.repeat(8), ntime: t.curtime, ntimeBase: t.curtime,
     networkTarget: hexToBytes(t.target), netDiff: difficultyOf(t.target), made: Date.now(), splitId: sp ? sp.id : 'solo',
     branches: base.branches, variant: (c) => build(c?.identity ?? gatewayIdentity),
   };
@@ -223,7 +226,7 @@ function makeJob(t) {
 // minimum-difficulty target solves a block per share, and a burst of parallel submitblock calls once
 // overflowed the node's work queue and exhausted its file descriptors.
 let solvedHeight = -1; let submitQueue = Promise.resolve(); let skipNoted = -1;
-const stratum = new StratumServer({ rawLog: !!args['raw-log'], idleSeconds: Number(args['idle-seconds'] ?? 1800), difficulty: DIFF, vardiff: VARDIFF, log, maxClients: Number(args['max-clients'] ?? 1024),
+const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['raw-log'], idleSeconds: Number(args['idle-seconds'] ?? 1800), difficulty: DIFF, vardiff: VARDIFF, log, maxClients: Number(args['max-clients'] ?? 1024),
   // a username that is a payable address makes the client its own identity, paid there (SPEC 7)
   onAuthorize: async (c, user) => { const addr = user.split('.')[0].trim(); const id = addr ? identityForAddress(addr) : null; if (id) c.identity = id; applyAssignment(c); },
   // the miner page's identity flow (xlogin): which worker this gateway derives for a master, then the signed descriptor and delegation
@@ -239,9 +242,9 @@ const stratum = new StratumServer({ rawLog: !!args['raw-log'], idleSeconds: Numb
   },
   onShare: async ({ job, fields, user, client, diff, target }) => {
   const v = job.variant(client), id = v.identity;
-  const header = { ...v.header, ...fields };
-  const d = pow.hashHeaderV2Detailed(header);
-  const powBytes = hexToBytes(d.blake2b2), hashBytes = hexToBytes(d.blockHash);
+  const sol = PROFILE.solve(v, fields); // the block this submit would make, and the hash it is judged by
+  const header = sol.header, d = { blockHash: sol.blockHash };
+  const powBytes = sol.powBytes, hashBytes = hexToBytes(sol.blockHash);
   const cs = cstat(client);
   if (!meets(powBytes, target)) { stats.rejected++; cs.rejected++; cs.rejectedDiff += diff; stats.rejectedDiff += diff; return { ok: false, code: 23, reason: 'low difficulty' }; }
   if (seen.has(d.blockHash)) { stats.rejected++; cs.rejected++; cs.rejectedDiff += diff; stats.rejectedDiff += diff; return { ok: false, code: 22, reason: 'duplicate' }; }
@@ -249,7 +252,7 @@ const stratum = new StratumServer({ rawLog: !!args['raw-log'], idleSeconds: Numb
   stats.shares++; stats.diff += diff; cs.shares++; cs.diff += diff; cs.lastShare = Date.now(); recent.push([Date.now(), diff]); cs.recent.push([Date.now(), diff]);
   const isBlock = meets(hashBytes, job.networkTarget);
   const stale = job.prev !== current?.prev;
-  const blockHex = isBlock ? k.codec.encodeHex('Block', { header, transactions: v.block.transactions }) : null;
+  const blockHex = isBlock ? k.codec.encodeHex('Block', { header, transactions: sol.transactions }) : null;
   // pooled work is judged at the pool's assignment for this master, whatever the local difficulty:
   // a hash above that target is a local receipt only; a solo share carries the local target and weighs nothing
   const a = job.splitId === 'solo' ? null : assignments.get(id.master);
@@ -261,7 +264,7 @@ const stratum = new StratumServer({ rawLog: !!args['raw-log'], idleSeconds: Numb
   const throttled = creditable && ++bucket.n > 150;
   const forward = creditable && !throttled;
   if (forward) { const ev = signEvent(id.key, { kind: 23400, tags: [['chain', NETWORK], ['h', String(job.height)], ['split', job.splitId]], content: {
-    chain: NETWORK, height: job.height, header: k.codec.encodeHex('BlockHeader', header), coinbase: k.codec.encodeHex('Transaction', v.block.coinbase), branches: v.branches,
+    chain: NETWORK, height: job.height, header: k.codec.encodeHex('BlockHeader', header), coinbase: k.codec.encodeHex('Transaction', sol.coinbase), branches: v.branches,
     target: a ? a.target : bytesToHex(target), ...(a ? { assignment: a.id } : {}), split: job.splitId, parents: [], job: job.id, ...(blockHex && job.height <= STOP ? { block: blockHex } : {}),
   } }); sentBy.set(ev.id, id.master); if (sentBy.size > 20000) sentBy.delete(sentBy.keys().next().value); poolSend({ type: 'share', event: ev }); }
   else { cs.local = (cs.local ?? 0) + 1; stats.local = (stats.local ?? 0) + 1; }
@@ -272,9 +275,9 @@ const stratum = new StratumServer({ rawLog: !!args['raw-log'], idleSeconds: Numb
     const r = await (submitQueue = submitQueue.catch(() => {}).then(() => job.height <= solvedHeight ? undefined : rpc('submitblock', blockHex)));
     if (r === undefined) return { ok: true };
     if (r === null) solvedHeight = Math.max(solvedHeight, job.height);
-    blocks.unshift({ height: job.height, hash: d.blockHash, time: Math.floor(Date.now() / 1000), user, master: id.master, coinbase: v.block.cbTxid, commitment: v.block.commitment, value: job.template.coinbasevalue, txs: v.block.transactions.length, accepted: r === null, result: r });
+    blocks.unshift({ height: job.height, hash: d.blockHash, time: Math.floor(Date.now() / 1000), user, master: id.master, coinbase: sol.cbTxid, commitment: v.block.commitment, value: job.template.coinbasevalue, txs: v.block.transactions.length, accepted: r === null, result: r });
     if (blocks.length > 200) blocks.pop();
-    if (r === null) { stats.blocks++; log(`BLOCK ${d.blockHash} height ${job.height} accepted by the node, coinbase ${v.block.cbTxid}, commitment ${v.block.commitment.slice(0, 16)}…`); await refresh(true); }
+    if (r === null) { stats.blocks++; log(`BLOCK ${d.blockHash} height ${job.height} accepted by the node, coinbase ${sol.cbTxid}, commitment ${v.block.commitment.slice(0, 16)}…`); await refresh(true); }
     else log(`BLOCK ${d.blockHash} refused by the node: ${r}`);
   }
   return { ok: true };
