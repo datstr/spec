@@ -246,7 +246,9 @@ const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['ra
   const header = sol.header, d = { blockHash: sol.blockHash };
   const powBytes = sol.powBytes, hashBytes = hexToBytes(sol.blockHash);
   const cs = cstat(client);
-  if (!meets(powBytes, target)) { stats.rejected++; cs.rejected++; cs.rejectedDiff += diff; stats.rejectedDiff += diff; return { ok: false, code: 23, reason: 'low difficulty' }; }
+  if (!meets(powBytes, target)) { stats.rejected++; cs.rejected++; cs.rejectedDiff += diff; stats.rejectedDiff += diff;
+    if (cs.rejected <= 3 || cs.rejected % 1000 === 0) log(`reject: low difficulty from ${client.remote} (${client.agent ?? ''}) job ${job.id} diff ${diff}: hash ${sol.blockHash.slice(0, 20)}… (${cs.rejected} for this client)`);
+    return { ok: false, code: 23, reason: 'low difficulty' }; }
   if (seen.has(d.blockHash)) { stats.rejected++; cs.rejected++; cs.rejectedDiff += diff; stats.rejectedDiff += diff; return { ok: false, code: 22, reason: 'duplicate' }; }
   seen.add(d.blockHash); if (seen.size > 200000) seen.delete(seen.values().next().value); // the set is emptied on a new tip; a chain stuck at a boundary would otherwise grow it forever
   stats.shares++; stats.diff += diff; cs.shares++; cs.diff += diff; cs.lastShare = Date.now(); recent.push([Date.now(), diff]); cs.recent.push([Date.now(), diff]);

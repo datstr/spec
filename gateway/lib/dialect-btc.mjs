@@ -32,8 +32,10 @@ export const btcDialect = {
     if (!/^[0-9a-f]{16}$/i.test(en2 ?? '') || !/^[0-9a-f]{8}$/i.test(ntime ?? '') || !/^[0-9a-f]{8}$/i.test(nonce ?? '')) return { error: [20, 'bad field size'] };
     if (vbits != null && !/^[0-9a-f]{8}$/i.test(vbits)) return { error: [20, 'bad version bits'] };
     // BIP 310: version = (job version & ~mask) | (submitted & mask). Some firmware sends the whole
-    // rolled version rather than just the bits, which the mask makes the same thing.
+    // rolled version rather than just the bits, which the mask makes the same thing. Some never send
+    // mining.configure and roll the BIP 320 bits anyway (a NexusS1/BM1373 via MRR, 2026-11-09): with
+    // no mask negotiated, the BIP 320 mask is assumed, as other pools do.
     const rolled = vbits != null ? parseInt(vbits, 16) >>> 0 : null;
-    return { fields: { extranonce: (c.en1 + en2).toLowerCase(), time: parseInt(ntime, 16) >>> 0, nonce: parseInt(nonce, 16) >>> 0, versionBits: rolled, versionMask: c.versionMask ?? 0 } };
+    return { fields: { extranonce: (c.en1 + en2).toLowerCase(), time: parseInt(ntime, 16) >>> 0, nonce: parseInt(nonce, 16) >>> 0, versionBits: rolled, versionMask: c.versionMask ?? VERSION_ROLLING_MASK } };
   },
 };
