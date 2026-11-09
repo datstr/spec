@@ -62,6 +62,9 @@ export class StratumServer {
       c.buf += d;
       // split into lines first: an ASIC's burst of submits can be many lines in one read; only an unterminated line has a size cap
       let i; while ((i = c.buf.indexOf('\n')) >= 0) { const line = c.buf.slice(0, i); c.buf = c.buf.slice(i + 1); if (this.rawLog) this.log(`RAW IN  ${c.remote}: ${line.slice(0, 300)}`); if (line.length > this.maxLineBytes) { this.log(`stratum: ${c.remote} dropped: line over ${this.maxLineBytes} bytes`); return sock.destroy(); } if (line.trim()) this.handle(c, line); }
+      // some firmware (Ibelink S3 cgminer 6.0.40 via MRR's proxy, 2026-10-20) sends a message with no newline and
+      // waits ~16 s for the reply: if what remains is one complete JSON object, take it as a line
+      const rest = c.buf.trim(); if (rest.startsWith('{') && rest.endsWith('}')) { try { JSON.parse(rest); c.buf = ''; if (this.rawLog) this.log(`RAW IN  ${c.remote} (no newline): ${rest.slice(0, 300)}`); this.handle(c, rest); } catch {} }
       if (c.buf.length > this.maxLineBytes) { this.log(`stratum: ${c.remote} dropped: line over ${this.maxLineBytes} bytes`); return sock.destroy(); }
     });
     sock.on('error', () => {}); sock.on('close', () => { this.clients.delete(c); this.log(`stratum: ${c.remote} closed`); });
