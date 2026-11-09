@@ -64,7 +64,7 @@ const MIN_BITS = args['min-bits'] ? String(args['min-bits']).toLowerCase() : nul
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 const rpc = await makeRpc(args.conf ?? '~/knots-testnet4/bitcoin.conf', NETWORK);
-const { k, pow, hash, script } = await loadEngine({ network: NETWORK, activationHeight: Number(args.activation ?? 0), headline: args.headline ?? '', genesis: args.genesis ?? null });
+const { k, pow, hash, script } = await loadEngine({ network: NETWORK, activationHeight: Number(args.activation ?? 0), headline: args.headline ?? '', genesis: args.genesis ?? null, powLimit: args['pow-limit'] ?? null });
 const { hexToBytes, bytesToHex, taggedHash } = hash;
 // the chain's work (template rules, coinbase form, header, stratum dialect, share check) comes from the kernel's network parameters
 const PROFILE = workProfile({ k, hash, pow });
