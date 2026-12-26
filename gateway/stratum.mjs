@@ -51,7 +51,7 @@ export class StratumServer {
     const addr = sock.remoteAddress ?? '';
     const same = [...this.clients].filter((x) => x.sock.remoteAddress === addr).length;
     if (this.clients.size >= this.maxClients || same >= this.maxPerAddress) { this.refused++; this.log(`stratum: ${addr} refused: ${this.clients.size >= this.maxClients ? 'max clients' : 'max per address'}`); return sock.destroy(); }
-    const c = { sock, buf: '', subscribed: false, user: null, en1: null, remote: `${sock.remoteAddress}:${sock.remotePort}`, diff: this.difficulty, fixedDiff: null, jobDiff: new Map(), since: Date.now(), sharesSince: 0, lastRetarget: Date.now() };
+    const c = { sock, buf: '', subscribed: false, user: null, en1: null, remote: `${sock.remoteAddress}:${sock.remotePort}`, diff: this.difficulty, fixedDiff: null, jobDiff: new Map(), jobWork: new Map(), work: null, since: Date.now(), sharesSince: 0, lastRetarget: Date.now() };
     this.clients.add(c);
     sock.setNoDelay?.(true); sock.setKeepAlive?.(true, 30000); // a dead peer behind a proxy must not look alive forever; a socket wrapped over WebSocket may lack these
     c.lastSeen = Date.now();
@@ -75,8 +75,8 @@ export class StratumServer {
   // A job may differ per client (its coinbase commits to the client's identity): job.variant(c) says how.
   notify(c, job, clean) {
     if (this.heldCpu(c)) { c.held = true; return; }
-    c.held = false; c.notified = (c.notified ?? 0) + 1; c.jobDiff.set(job.id, c.diff); if (c.jobDiff.size > 128) c.jobDiff.delete(c.jobDiff.keys().next().value); // must outlast the retained jobs, or an old job's share is judged at the wrong difficulty
-    const v = job.variant ? job.variant(c) : job;
+    c.held = false; c.notified = (c.notified ?? 0) + 1; c.jobDiff.set(job.id, c.diff); if (c.jobDiff.size > 128) { const old = c.jobDiff.keys().next().value; c.jobDiff.delete(old); c.jobWork.delete(old); } // must outlast the retained jobs, or an old job's share is judged at the wrong difficulty
+    const v = job.variant ? job.variant(c) : job; c.work = v.key ?? null; c.jobWork.set(job.id, c.work);
     this.send(c, { id: null, method: 'mining.notify', params: this.dialect.notify(job, v, clean) });
   }
   // The current job again for one client, under a new id: after its identity changed, its coinbase did too.
@@ -164,7 +164,7 @@ export class StratumServer {
         const { fields } = parsed;
         const diff = c.jobDiff.get(jobId) ?? c.diff, target = this.targetFor(diff);
         try {
-          const r = await this.onShare({ job, fields, user: c.user || user, client: c, diff, target });
+          const r = await this.onShare({ job, work: c.jobWork.get(jobId), fields, user: c.user || user, client: c, diff, target });
           if (r.ok) {
             this.reply(c, id, true); c.sharesSince++; this.floodGuard(c); this.retarget(c);
             // a miner that mines one share per job and then waits (ratum's sia-test-miner) gets the same job again under a new id

@@ -41,7 +41,7 @@ export function miner(port) {
   m.say = (o) => m.s.write((typeof o === 'string' ? o : JSON.stringify(o)) + '\n');
   m.login = (user, pass = 'x') => { m.say({ id: 1, method: 'mining.subscribe', params: ['test'] }); m.say({ id: 2, method: 'mining.authorize', params: [user, pass] }); };
   // work on the latest job until a hash is below `limit` (hex, display order), then submit it as `id`
-  m.mine = (id, limit) => { const [job, prev, c1, c2, , ver, bits, nt] = m.jobs.at(-1), en2 = '0000000000000001';
+  m.mine = (id, limit, en2 = '0000000000000001') => { const [job, prev, c1, c2, , ver, bits, nt] = m.jobs.at(-1);
     const head = Buffer.concat([rev(un(ver)), ...prev.match(/.{8}/g).map((w) => rev(un(w))), dsha(un(c1 + m.en1 + en2 + c2)), rev(un(nt)), rev(un(bits)), Buffer.alloc(4)]);
     for (let nonce = 0; ; nonce++) { head.writeUInt32LE(nonce, 76); const h = rev(dsha(head)).toString('hex'); if (h < limit) { m.say({ id, method: 'mining.submit', params: ['u', job, en2, nt, nonce.toString(16).padStart(8, '0')] }); return h; } } };
   return m;

@@ -3,7 +3,8 @@
 //   node gateway/test/minimum.mjs
 import http from 'node:http';
 import { standInNode, startGateway, miner, checker, sleep, until, ADDRESS } from './stand-in.mjs';
-import { SCHEMA } from '../lib/engine.mjs'; import { signEvent, verifyEvent, randomKey, content } from '../lib/nostr.mjs'; import { targetForDifficulty } from '../lib/target.mjs';
+import { SCHEMA } from '../lib/engine.mjs'; import { signEvent, verifyEvent, randomKey, content } from '../lib/nostr.mjs'; import { targetForDifficulty } from '../lib/target.mjs'; import { shareCommitment } from '../lib/block.mjs';
+const hash = await import(`${SCHEMA}/codec/hash.js`);
 const { attachWsServer } = await import(`${SCHEMA}/codec/ws.js`);
 const t = checker(), { is } = t, NET = 'btc:regtest', hex = (b) => Buffer.from(b).toString('hex');
 
@@ -33,6 +34,12 @@ const [master] = withMin(0.0001)[0]; rig.mine(10, assigned.get(master).target); 
 is('its share names the assignment and exactly its target', [rig.replies.get(10)?.result, shares.length, content(shares[0] ?? {})?.assignment, content(shares[0] ?? {})?.target], [true, 1, assigned.get(master).id, assigned.get(master).target]);
 const jobs = rig.jobs.length; assign(master, 0.0004); await until(() => rig.diff === 0.0004);
 is('the pool can still raise it, and the job follows', [rig.diff, rig.jobs.length], [0.0004, jobs + 1]);
+const inFlight = rig.jobs.at(-2), was = content(shares[0])?.assignment; rig.jobs.push(inFlight); shares.length = 0; rig.mine(11, hex(targetForDifficulty(0.0001)), '0000000000000002'); rig.jobs.pop(); await until(() => shares.length);
+is('work under way when it changed is credited at the assignment it was sent with', [rig.replies.get(11)?.result, content(shares[0] ?? {})?.assignment === was, was === assigned.get(master).id], [true, true, false]);
+const c0 = content(shares[0]).coinbase, bound = (id) => c0.includes(shareCommitment(hash, shares[0].pubkey, id));
+is('and its coinbase names that one', [bound(was), bound(assigned.get(master).id), bound(null)], [true, false, false]);
+const n = rig.jobs.length; assign(master, 0.0004); await until(() => rig.jobs.length > n); await sleep(100);
+is('a new assignment at the same difficulty is a new job', rig.jobs.length, n + 1);
 rig.say({ id: 20, method: 'mining.suggest_difficulty', params: [0.00001] }); await until(() => rig.replies.has(20)); await sleep(100);
 is('a suggestion cannot move it off its assignment', rig.diff, 0.0004);
 const again = miner(gw.port); again.login(ADDRESS + '.rig2', 'd=0.0001'); await until(() => again.diff === 0.0004);

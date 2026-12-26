@@ -106,11 +106,15 @@ const masterOf = (c) => c.identity?.master ?? MASTER;
 // It is always pinned there: left on local vardiff it would drift above its assignment and be under-credited (#6).
 // The miner's own minimum is in the assignment already. Where the pool cannot know it (a delegated miner states it in
 // the descriptor it signs itself; an older coordinator), the assignment still holds: work above it is not credited.
+// What a client's work commits to is its identity's worker and the assignment it is weighed by, so the same
+// difficulty under another assignment is other work all the same.
+const workKey = (id, a) => `${id.pubkey}:${a?.id ?? 'none'}`;
 function applyAssignment(c) {
   const a = assignments.get(masterOf(c)); if (!a || !c.subscribed) return;
   const d = Math.max(stratum.vardiff?.min ?? 0, Math.min(a.diff, current?.netDiff ?? Infinity));
   if (c.minerDiff > a.diff * 1.01 && !c.warned) { c.warned = true; log(`stratum: ${c.remote} asked for ${c.minerDiff} or more and is assigned ${a.diff}`); }
   c.floorDiff = null; c.fixedDiff = d; stratum.setDiff(c, d, 'pool assignment');
+  if (current && current.splitId !== 'solo' && a.from <= current.height && c.work !== workKey(c.identity ?? gatewayIdentity, a)) stratum.renotify(c, true);
 }
 function onAssignment(ev) {
   if (!ev || ev.kind !== 23402 || !verifyEvent(ev) || (pool.pubkey && ev.pubkey !== pool.pubkey)) return log('pool: assignment with a bad signature ignored');
@@ -216,22 +220,25 @@ function makeJob(t) {
   // an empty split (the window has no shares yet) says: pay your own master alone, and the
   // share still names the split, so it is credited and the window fills
   const split = sp && sp.outputs.length ? scaleSplit(sp.outputs, t.coinbasevalue) : null;
-  const variants = new Map(); // identity pubkey → the block for that identity: the commitment output differs, and solo pays it
+  // one block per identity and assignment: the commitment names both, and solo pays the identity. A variant's key
+  // says which it is, so a share is judged against the work it was mined on, whatever was assigned since.
+  const variants = new Map();
   const build = (id) => {
-    if (!variants.has(id.pubkey)) {
-      const b = buildBlock({ k, hash, template: t, payScripts: [id.payout], worker: id.pubkey, split, form: PROFILE.coinbase(t) });
+    const a = sp ? assignments.get(id.master) : null, assignment = a && a.from <= t.height ? a : null, key = workKey(id, assignment);
+    if (!variants.has(key)) {
+      const b = buildBlock({ k, hash, template: t, payScripts: [id.payout], worker: id.pubkey, assignment: assignment?.id, split, form: PROFILE.coinbase(t) });
       const branches = coinbaseBranches([b.cbTxid, ...t.transactions.map((x) => x.txid)]);
       const made = PROFILE.make(b, t, branches); b.header = made.header;
-      variants.set(id.pubkey, { identity: id, block: b, branches, ...made });
+      variants.set(key, { key, identity: id, assignment, block: b, branches, ...made });
     }
-    return variants.get(id.pubkey);
+    return variants.get(key);
   };
   const base = build(gatewayIdentity);
   return {
     id: (++jobSeq).toString(16).padStart(8, '0'), height: t.height, prev: t.previousblockhash, template: t, block: base.block,
     prevHidden: base.prevHidden, coinb1: base.coinb1, bits: t.bits, ntimeField: '00'.repeat(8), ntime: t.curtime, tag: jobSeq & 0x7fffffff,
     networkTarget: hexToBytes(t.target), netDiff: difficultyOf(t.target), made: Date.now(), splitId: sp ? sp.id : 'solo',
-    branches: base.branches, variant: (c) => build(c?.identity ?? gatewayIdentity),
+    branches: base.branches, variant: (c, key) => variants.get(key) ?? build(c?.identity ?? gatewayIdentity),
   };
 }
 
@@ -283,8 +290,8 @@ const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['ra
     if (method === 'mining.datstr_identity') { const id = identityForDelegation(params[0], params[1]); c.identity = id; stratum.renotify(c, true); applyAssignment(c); return { master: id.master, worker: id.pubkey, payout: id.payout }; }
     return undefined;
   },
-  onShare: async ({ job, fields, user, client, diff, target }) => {
-  const v = job.variant(client), id = v.identity;
+  onShare: async ({ job, work, fields, user, client, diff, target }) => {
+  const v = job.variant(client, work), id = v.identity;
   const sol = PROFILE.solve(v, fields, job); // the block this submit would make, and the hash it is judged by
   const header = sol.header, d = { blockHash: sol.blockHash };
   const powBytes = sol.powBytes, hashBytes = hexToBytes(sol.blockHash);
@@ -300,12 +307,12 @@ const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['ra
   const blockHex = isBlock ? k.codec.encodeHex('Block', { header, transactions: sol.transactions }) : null;
   // pooled work is judged at the pool's assignment for this master, whatever the local difficulty:
   // a hash above that target is a local receipt only; a solo share carries the local target and weighs nothing
-  const a = job.splitId === 'solo' ? null : assignments.get(id.master);
+  const a = v.assignment;
   // At most 150 *forwarded* shares a second per identity. The budget must only be spent on
   // shares that would actually be sent: counting local receipts here let a miner's own hashes
   // eat the allowance and silently drop its creditable shares, under-crediting a fast rig.
   const bucket = (id.forward ??= { t: Date.now(), n: 0 }); const nowMs = Date.now(); if (nowMs - bucket.t >= 1000) { bucket.t = nowMs; bucket.n = 0; }
-  const creditable = job.splitId === 'solo' || (a && a.from <= job.height && meets(powBytes, a.targetBytes));
+  const creditable = job.splitId === 'solo' || (a && meets(powBytes, a.targetBytes));
   const throttled = creditable && ++bucket.n > 150;
   const forward = creditable && !throttled;
   if (forward) { const ev = signEvent(id.key, { kind: 23400, tags: [['chain', NETWORK], ['h', String(job.height)], ['split', job.splitId]], content: {

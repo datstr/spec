@@ -156,10 +156,13 @@ The coinbase is the gateway's, built to these rules so a verifier can check it:
 3. The datstr commitment is a zero-value output whose script is
    `OP_RETURN <32 bytes>`, 34 bytes in all, so it fits the RDTS output-script limit
    on the BLAKE2b chains. The 32 bytes are
-   `taggedHash("datstr/share", worker_pubkey || parents_root)`, where
-   `parents_root` is 32 zero bytes at level 1 and the DAG parents root at level 3.
+   `taggedHash("datstr/share", worker_pubkey || parents_root || assignment)`, where
+   `parents_root` is 32 zero bytes at level 1 and the DAG parents root at level 3, and
+   `assignment` is the event id of the assignment (section 8.4) the work is done under,
+   32 zero bytes for work done without one, which is solo work.
    This binds the proof of work to the worker key: a share cannot be re-signed by
-   another key, and a stolen block cannot be re-credited.
+   another key, and a stolen block cannot be re-credited. It binds it to the assignment
+   too, so what a share will weigh is settled before the first hash.
 4. No other output. A gateway that wants a donation adds it to its own payout
    script, not to the coinbase.
 
@@ -265,8 +268,9 @@ credited to its master, its coinbase commits to that worker, and the coinbase pa
 address. The gateway registers every such identity with the coordinator over the same
 socket (`register`, section 11.1).
 
-Because the commitment output names the worker, a gateway builds one coinbase per identity
-from the same template, and a client's job changes when its identity does.
+Because the commitment output names the worker and the assignment, a gateway builds one
+coinbase per identity and assignment from the same template, and a client's job changes when
+either does. A share is judged against the coinbase its job was sent with.
 
 **Difficulty is per connection.** Difficulty 1 means a share is expected every 2^32 hashes,
 ratum's convention, and a difficulty's target is 2^224 divided by it, compared big-endian
@@ -325,7 +329,8 @@ named code otherwise:
 6. `coinbase-decode`, `coinbase-height`: the coinbase decodes and its BIP34 height is `height`.
 7. `merkle`: the coinbase txid and `branches` reproduce the header's merkle root. On the
    BLAKE2b chains this also fixes H2 and so the `coinb1` the machine hashed.
-8. `commitment`: the last output is the datstr commitment for this worker and `parents`.
+8. `commitment`: the last output is the datstr commitment for this worker, `parents` and
+   `assignment`.
 9. `split`: the outputs before it, less a witness commitment if present, are exactly the
    named split's outputs scaled to their sum (section 9.3), for a split the verifier issued
    for this height and still holds; a split with no outputs (the window held no shares)
@@ -334,7 +339,7 @@ named code otherwise:
    weighing nothing and never in a window (8.2).
 10. `pow`: the proof-of-work hash, before the XOR mask, is at or below `target`.
 11. `assignment` (not for a solo share): the share names an assignment the verifier issued
-    to the share's master, valid at the share's height and time (8.4), and `target` is that
+    to the share's master, in force at the share's height (8.4), and `target` is that
     assignment's target.
 12. `difficulty-floor` (not for a solo share): `2^224 / target` is at least the pool's
     `minDifficulty`.
@@ -393,13 +398,11 @@ master to the assignment's and judges the work it forwards at the assignment's t
 whatever it does with its machines below that is its own business, and a hash that meets
 the local target but not the assignment's is a local receipt only.
 
-A share at height `h` signed at time `t` may name one of three assignments for its master
-among those whose `from` is at or below `h`: the latest issued at or before `t`; the one
-issued before that, if `t` is within `assignmentGrace` seconds of the latest being issued,
-so a target change never refuses work already in flight; or the first one issued after `t`
-but within `assignmentGrace` seconds of it, which absorbs clock skew between gateway and
-coordinator. "Latest" is relative to the share's own signing time, never to assignments
-issued later, so the rule gives the same answer during verification and in any replay. Every assignment is retained (section 11) and
+A share at height `h` may name any assignment issued to its master whose `from` is at or
+below `h`. No time limit is needed: the coinbase names the assignment (section 6.1), so it was
+chosen before the work, and the expected credit per hash is the same at every target chosen
+beforehand. A target change therefore never refuses work already in flight, and the share's
+own `created_at`, which its signer writes, decides nothing. Every assignment is retained (section 11) and
 the rule is a pure function of the assignment events, so a replay recomputes each share's
 weight from them rather than from the share.
 

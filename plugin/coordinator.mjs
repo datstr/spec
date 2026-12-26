@@ -6,6 +6,7 @@ import { mkdir, readFile, writeFile, appendFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import { signEvent, verifyEvent, verifyConsent, checkAuth, content as contentOf, pubkeyOf } from '../gateway/lib/nostr.mjs';
 import { rootFromBranches } from '../gateway/lib/merkle.mjs';
+import { shareCommitment } from '../gateway/lib/block.mjs';
 import { computeSplit, windowOf, scaleSplit, difficultyOf } from '../gateway/lib/split.mjs';
 import { meets, targetForDifficulty } from '../gateway/lib/target.mjs';
 import { scriptToAddress } from '../gateway/lib/address.mjs';
@@ -20,7 +21,7 @@ const ledger = ({ id, name, description, currency, entries, extra = {} }) => {
 const didOf = (pubkey) => `did:nostr:${pubkey}`;
 export const KIND = { share: 23400, ack: 23401, assignment: 23402, split: 23403, pool: 33400, miner: 33401, delegation: 33402, snapshot: 33404, block: 33405 };
 const RULES = ['segwit', 'blake2b'];
-const DEFAULTS = { feeBps: 0, feeScript: null, windowMultiple: 2, windowMinWeight: 0, windowMaxAge: 0, minDifficulty: 1, startDifficulty: 1, vardiffSeconds: 10, assignmentGrace: 120, maxDifficulty: 1e8, minPayout: 546, maxOutputs: 512, staleDepth: 3, splitGrace: 30, poll: 1, splitDelayMs: 500,
+const DEFAULTS = { feeBps: 0, feeScript: null, windowMultiple: 2, windowMinWeight: 0, windowMaxAge: 0, minDifficulty: 1, startDifficulty: 1, vardiffSeconds: 10, maxDifficulty: 1e8, minPayout: 546, maxOutputs: 512, staleDepth: 3, splitGrace: 30, poll: 1, splitDelayMs: 500,
   // socket hygiene: connections in all and per remote address, bytes per message, messages per second per connection (burst is twice that)
   maxConnections: 256, maxPerAddress: 16, maxMessageBytes: 4 * 1024 * 1024, maxMessagesPerSecond: 500, helloTimeoutMs: 15000, requireAuth: false };
 
@@ -122,19 +123,6 @@ export class Coordinator {
     const l = this.assignmentsByMaster.get(rec.master) ?? []; l.push(rec); l.sort((a, b) => a.from - b.from || a.at - b.at); this.assignmentsByMaster.set(rec.master, l);
   }
   currentAssignment(master) { return this.assignmentsByMaster.get(master)?.at(-1) ?? null; }
-  // the assignments a share of `master` at `height`, signed at `time`, may name: the latest whose
-  // `from` is at or below the height, or the one before it within the grace after the latest was issued
-  // 8.4: the latest issued at or before the share's signing time, the one before it within the
-  // grace, or the first issued after it within the grace (clock skew); never anything later
-  validAssignments(master, height, time) {
-    const grace = this.params.assignmentGrace;
-    const all = (this.assignmentsByMaster.get(master) ?? []).filter((a) => a.from <= height);
-    const before = all.filter((a) => a.at <= time), latest = before.at(-1), prev = before.at(-2);
-    const next = all.find((a) => a.at > time && a.at <= time + grace);
-    const ok = [];
-    if (latest) ok.push(latest); if (latest && prev && time <= latest.at + grace) ok.push(prev); if (next) ok.push(next);
-    return ok;
-  }
   // a master's descriptor may state `minDifficulty`, the lowest its machines accept. It is signed by the master and
   // only moves the assignment, which is fixed before the work: a share still weighs what its assignment says (8.2)
   minimumOf(master) { const d = this.masters.get(master)?.descriptor, m = Number(d && contentOf(d)?.minDifficulty); return m > 0 && Number.isFinite(m) ? m : 0; }
@@ -314,8 +302,8 @@ export class Coordinator {
     const cbTxid = this.k.codec.txid(coinbase);
     if (rootFromBranches(cbTxid, c.branches ?? []) !== header.merkleRoot) return fail('merkle');
     const last = coinbase.outputs.at(-1);
-    const parentsRoot = '00'.repeat(32);
-    const expected = '6a20' + this.hash.bytesToHex(this.hash.taggedHash('datstr/share', this.hash.hexToBytes(ev.pubkey + parentsRoot)));
+    if (c.split !== 'solo' && !/^[0-9a-f]{64}$/.test(c.assignment ?? '')) return fail('assignment', 'unknown assignment');
+    const expected = '6a20' + shareCommitment(this.hash, ev.pubkey, c.split === 'solo' ? null : c.assignment);
     if (!last || last.value !== 0 || last.scriptPubKey !== expected) return fail('commitment');
     const hasWitness = coinbase.outputs.length >= 2 && coinbase.outputs.at(-2).scriptPubKey.startsWith('6a24aa21a9ed');
     const payOutputs = coinbase.outputs.slice(0, coinbase.outputs.length - 1 - (hasWitness ? 1 : 0));
@@ -338,13 +326,14 @@ export class Coordinator {
     if (!meets(this.hash.hexToBytes(d.blake2b2), this.hash.hexToBytes(c.target))) return fail('pow', 'hash above the share target');
     // SPEC 8.2/8.4: a solo share is a receipt and weighs nothing; any other share weighs the
     // difficulty of the assignment it names, which must be the coordinator's own, for this
-    // master, valid at this height, and the target it carries must be the assignment's
+    // master, in force at this height, and the target it carries must be the assignment's. The
+    // coinbase commits to it, so it was chosen before the work and any of them is a fair weight
     let weight = 0, assignmentId = null;
     if (c.split !== 'solo') {
       const a = this.assignments.get(c.assignment ?? '');
       if (!a) return fail('assignment', 'unknown assignment');
       if (a.master !== masterKey) return fail('assignment', 'assignment is for another master');
-      if (!this.validAssignments(masterKey, c.height, ev.created_at).includes(a)) return fail('assignment', 'assignment not valid for this height');
+      if (a.from > c.height) return fail('assignment', 'assignment not valid for this height');
       if (c.target.toLowerCase() !== a.target) return fail('assignment', 'target differs from the assignment');
       weight = difficultyOf(a.target); assignmentId = a.id;
       if (weight < this.params.minDifficulty) return fail('difficulty-floor', `${weight} < ${this.params.minDifficulty}`);
