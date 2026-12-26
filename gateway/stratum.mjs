@@ -84,7 +84,7 @@ export class StratumServer {
   // wait for a miner that never sends one. Said earlier they would be the gateway's defaults, and some rented rigs
   // leave a pool for good over a difficulty below their minimum, or over a job whose coinbase is replaced at once.
   start(c) {
-    if (c.started || c.sock.destroyed) return; clearTimeout(c.startTimer);
+    if (c.started || c.refused || c.sock.destroyed) return; clearTimeout(c.startTimer);
     this.onStart?.(c); this.pin(c); c.started = true; // settled first, said after
     this.setDifficulty(c); this.renotify(c, true); // work of its own: a rig back on its old extranonce would repeat what it did
   }
@@ -158,6 +158,7 @@ export class StratumServer {
     catch (e) { this.log(`stratum: ${c.remote} ${String(line).slice(0, 100)}: ${e.message}`); this.refuse(c, m.id ?? null, 20, 'bad request'); }
   }
   async request(c, id, method, params) {
+    if (c.refused) return this.refuse(c, id, 24, 'not authorized');
     switch (method) {
       case 'mining.subscribe': {
         c.agent = String(params[0] ?? '').slice(0, 100);
@@ -169,9 +170,15 @@ export class StratumServer {
         return;
       }
       case 'mining.authorize': {
+        const was = { user: c.user, minerDiff: c.minerDiff };
         c.user = String(params[0] ?? '').replace(/,d=[^,]*/, '');
         c.minerDiff = this.minimumOf(params[0], params[1]); const sent = c.notified;
-        c.authorizing = true; try { await this.onAuthorize?.(c, c.user, String(params[1] ?? '')); c.authorizing = false; } catch (e) { c.authorizing = false; this.log(`stratum: ${c.remote} authorize ${c.user}: ${e.message}`); return this.refuse(c, id, 24, e.message); }
+        c.authorizing = true; try { await this.onAuthorize?.(c, c.user, String(params[1] ?? '')); c.authorizing = false; } catch (e) {
+          this.log(`stratum: ${c.remote} authorize refused: ${e.message}`); this.refuse(c, id, 24, e.message);
+          // whoever it already was, it stays. One that is nobody yet gets no work and is let go once it has the answer
+          Object.assign(c, was, { authorizing: false }); if (c.user == null) { c.started = false; c.refused = true; clearTimeout(c.startTimer); setTimeout(() => c.sock.destroy(), 500).unref(); }
+          return;
+        }
         this.reply(c, id, true); this.log(`stratum: ${c.remote} authorized ${c.user}${c.identity ? ` as ${c.identity.mode} master ${c.identity.master.slice(0, 12)}…` : ''}`);
         if (!c.started) { if (c.subscribed) this.start(c); }
         else { this.pin(c); if (c.identity && this.job && c.notified === sent) this.renotify(c, true); } // its coinbase changed with its identity
