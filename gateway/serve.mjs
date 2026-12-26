@@ -127,6 +127,9 @@ function onAssignment(ev) {
 }
 function poolRegister(id) { if (id.master === MASTER) return; poolSend({ type: 'register', descriptor: id.descriptor, ...(id.delegation ? { delegation: id.delegation } : {}) }); }
 const roundUp = (d) => { const e = 10 ** Math.floor(Math.log10(d)), m = d / e; return Number(((m <= 1.0001 ? 1 : m <= 2.0001 ? 2 : m <= 5.0001 ? 5 : 10) * e).toPrecision(3)); };
+// A name that is no address of this chain but was plainly meant as one: another chain's, or mistyped. Its work would
+// be paid to the gateway without a word, so it is refused. A short name (rig1, x) is a miner of the gateway's own.
+const meantAsAddress = (name) => name.length > 25 || /^(bc|tb|bcrt)1/i.test(name);
 function identityForAddress(address, minimum = 0) {
   // the gateway's own floor covers a lower one; rounded up to 1, 2 or 5 times a power of ten, so that an address
   // has a few dozen identities at most, whatever its clients send
@@ -277,6 +280,7 @@ async function submitBlock({ job, hex, hash, user, master, coinbase, block }) {
 const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['raw-log'], idleSeconds: Number(args['idle-seconds'] ?? 1800), difficulty: DIFF, vardiff: VARDIFF, log, maxClients: Number(args['max-clients'] ?? 1024),
   // a username that is a payable address makes the client its own identity, paid there (SPEC 7)
   onAuthorize: async (c, user) => { const addr = user.split('.')[0].trim(); let id = addr ? identityForAddress(addr, c.minerDiff) : null;
+    if (!id && meantAsAddress(addr)) throw new Error(`not a payout address on ${NETWORK}: ${addr.slice(0, 100)}`);
     // a miner of the gateway's own that states a minimum: an identity for it too, paid where the gateway is
     if (!id && c.minerDiff > FLOOR && pool.url && !DESCRIPTOR) id = identityForAddress(payAddrs[0], c.minerDiff);
     c.identity = id ?? undefined;
