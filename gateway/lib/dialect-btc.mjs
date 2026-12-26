@@ -13,6 +13,7 @@ export const btcDialect = {
   name: 'btc',
   oneSharePerJob: () => false,
   subscribe(c, sid) { c.en1 = hex8(sid); return [[['mining.set_difficulty', c.en1], ['mining.notify', c.en1]], c.en1, 8]; },
+  sidOf: (en1) => typeof en1 === 'string' && /^[0-9a-f]{8}$/i.test(en1) ? parseInt(en1, 16) : 0, // a session it asks to resume
   configure(c, params) {
     const exts = Array.isArray(params[0]) ? params[0] : [], opts = params[1] ?? {};
     const r = {};

@@ -188,6 +188,7 @@ async function onSplit(ev) {
   const w = c.window ?? {};
   const mine = w.from != null && w.to != null && ackedSeqs.some((q) => q >= w.from && q <= w.to);
   const paysMe = outs.some(([spk]) => spk === MASTER_PAYOUT);
+  if (outs.some((o) => !/^([0-9a-f]{2}){2,100}$/.test(o?.[0]))) { pool.splits.delete(c.height); return log(`pool: split for h${c.height} REFUSED: it pays something that is not a script; solo for this height`); }
   if (outs.length && mine && !paysMe) { pool.splits.delete(c.height); return log(`pool: split for h${c.height} REFUSED: my shares are in its window but it pays my master nothing; solo for this height`); }
   if (outs.length) {
     const known = await knownScripts();
@@ -202,7 +203,9 @@ async function onSplit(ev) {
 function poolSend(obj) { if (pool.connected && pool.ws) pool.ws.send(JSON.stringify(obj)); }
 poolConnect();
 
-let jobSeq = 0, current = null, seen = new Set();
+// job ids do not repeat across restarts: a proxy that maps our ids to its own keeps the old mapping for one it has
+// seen, and puts its rig back on a dead job. They count from the clock in seconds, which is ahead of any earlier run.
+let jobSeq = Math.floor(Date.now() / 1000) & 0x7fffffff, current = null, seen = new Set();
 const stats = { shares: 0, rejected: 0, blocks: 0, diff: 0, rejectedDiff: 0 };
 const started = Date.now();
 let VERSION = 'datstr-gateway/0.0.1';
@@ -277,7 +280,7 @@ const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['ra
     // a miner of the gateway's own that states a minimum: an identity for it too, paid where the gateway is
     if (!id && c.minerDiff > FLOOR && pool.url && !DESCRIPTOR) id = identityForAddress(payAddrs[0], c.minerDiff);
     c.identity = id ?? undefined; applyAssignment(c); },
-  onSubscribe: (c) => applyAssignment(c),
+  onStart: (c) => applyAssignment(c), startWait: Number(args['start-wait'] ?? 3) * 1000, repeatJob: args['repeat-job'] === 'off' ? [] : [2000, 6000],
   assigned: (c) => pool.connected && assignments.has(masterOf(c)),
   // the miner page's identity flow (xlogin): which worker this gateway derives for a master, then the signed descriptor and delegation
   onMethod: async (c, method, params) => {
@@ -405,7 +408,7 @@ function snapshot() {
     },
     coinbaser: j ? j.block.coinbase.outputs.slice(0, j.block.nSplit).map((o, i) => ({ value_sats: o.value, address: scriptToAddress(o.scriptPubKey, k.params.bech32Hrp) ?? o.scriptPubKey, remainder: i === 0 && j.block.nSplit > 1 })) : [],
     clients: [...stratum.clients].map((c) => { const cs = cstat(c); return {
-      remote: c.remote, username: c.user, useragent: c.agent ?? '', subscribed: c.subscribed, difficulty: c.diff, fixed: c.fixedDiff, hashrate: rateOf(cs.recent, now),
+      remote: c.remote, username: c.user, useragent: c.agent ?? '', subscribed: c.subscribed, difficulty: c.diff, fixed: c.fixedDiff, stuck: !!c.stuck, not_found: c.notFound ?? 0, hashrate: rateOf(cs.recent, now),
       identity: c.identity ? { mode: c.identity.mode, master: c.identity.master, worker: c.identity.pubkey, address: c.identity.address } : { mode: 'gateway', master: MASTER, worker: WORKER, address: payAddrs[0] },
       accepted_count: cs.shares, accepted_diff: cs.diff, rejected_count: cs.rejected, rejected_diff: cs.rejectedDiff,
       last_accepted_seconds: cs.lastShare ? Math.floor((now - cs.lastShare) / 1000) : null, connected_seconds: Math.floor((now - cs.since) / 1000),

@@ -239,7 +239,7 @@ export class Coordinator {
     if (!d || d.kind !== KIND.miner || !verifyEvent(d)) return { error: 'a signed miner descriptor (kind 33401) is needed' };
     const c = contentOf(d);
     const payout = c?.payout?.[this.chain] ?? c?.payout;
-    if (typeof payout !== 'string' || !/^[0-9a-f]+$/i.test(payout)) return { error: 'descriptor has no payout script for this chain' };
+    if (typeof payout !== 'string' || !/^([0-9a-f]{2}){2,100}$/i.test(payout)) /* whole bytes: one that cannot be written into a coinbase would stop everybody's */ return { error: 'descriptor has no payout script for this chain' };
     const known = this.masters.get(d.pubkey);
     if (!known || known.descriptor.created_at < d.created_at) {
       this.masters.set(d.pubkey, { pubkey: d.pubkey, payout: payout.toLowerCase(), descriptor: d });

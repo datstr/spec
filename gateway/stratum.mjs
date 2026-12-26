@@ -14,18 +14,20 @@ import { siaDialect } from './lib/dialect-sia.mjs';
 // three significant digits, rounded down: a hair above the assignment, or above what a block takes, is work lost
 const floor3 = (d) => { const r = Number(d.toPrecision(3)); return r > d * (1 + 1e-9) ? Number((r - 10 ** (Math.floor(Math.log10(d)) - 2)).toPrecision(3)) : r; };
 
+const STUCK = 20; // submits in a row for unknown jobs
+
 export class StratumServer {
-  constructor({ onShare, onAuthorize = null, onMethod = null, onSubscribe = null, assigned = null, difficulty = 1, vardiff = null, log = console.log, maxClients = 1024, maxLineBytes = 16384, maxPerAddress = 64, idleSeconds = 1800, rawLog = false, dialect = siaDialect }) {
+  constructor({ onShare, onAuthorize = null, onMethod = null, onStart = null, assigned = null, difficulty = 1, vardiff = null, log = console.log, maxClients = 1024, maxLineBytes = 16384, maxPerAddress = 64, idleSeconds = 1800, rawLog = false, startWait = 3000, repeatJob = [2000, 6000], dialect = siaDialect }) {
     this.dialect = dialect;
-    this.onShare = onShare; this.onAuthorize = onAuthorize; this.onMethod = onMethod; this.onSubscribe = onSubscribe; this.assigned = assigned; this.difficulty = difficulty; this.log = log;
+    this.onShare = onShare; this.onAuthorize = onAuthorize; this.onMethod = onMethod; this.onStart = onStart; this.assigned = assigned; this.difficulty = difficulty; this.log = (m) => log(String(m).replace(/[\x00-\x1f\x7f-\x9f]/g, '?')); // names and job ids in it are the miner's own words
     this.maxClients = maxClients; this.maxLineBytes = maxLineBytes; this.maxPerAddress = maxPerAddress; this.refused = 0;
     // a rig spreads its hash over several sockets, so any one of them can be legitimately quiet for
     // minutes. Only a much longer silence means a dead peer behind a proxy.
-    this.idleSeconds = idleSeconds; this.rawLog = rawLog;
+    this.idleSeconds = idleSeconds; this.startWait = startWait; this.repeatJob = repeatJob; this.rawLog = rawLog;
     this.vardiff = vardiff && { targetSeconds: 10, min: 0.0001, max: 1e6, window: 60, ...vardiff };
     this.clients = new Set(); this.job = null; this.jobs = new Map(); this.sid = 0; this.clone = 0;
     this.server = net.createServer((sock) => this.accept(sock));
-    if (this.vardiff) this.timer = setInterval(() => { for (const c of this.clients) if (c.subscribed) this.retarget(c); }, 5000);
+    if (this.vardiff) this.timer = setInterval(() => { for (const c of this.clients) if (c.subscribed) this.safely(c, () => this.retarget(c)); }, 5000);
     // a subscribed client that has sent nothing for idleSeconds is hung or behind a dead proxy: hang up so it reconnects
     this.idleTimer = setInterval(() => { const now = Date.now(), ms = (this.idleSeconds ?? 1800) * 1000;
       for (const c of this.clients) if (c.subscribed && now - (c.lastSeen ?? now) > ms) { this.log(`stratum: ${c.remote} dropped: silent for ${Math.round((now - c.lastSeen) / 1000)} s`); try { c.sock.destroy(); } catch {} } }, 15000);
@@ -36,8 +38,11 @@ export class StratumServer {
   // window) such clients get no job at all and go quiet; an ASIC, which can solve the real
   // block and which a marketplace counts as offline if starved, is never held.
   heldCpu(c) { return this.holdCpu && this.oneSharePerJob(c); }
-  // The same job under a new id that leads the miner to new work (the dialect says how).
-  cloneJob(job) { const n = ++this.clone; const c = this.dialect.clone(job, n); this.jobs.set(c.id, c); return c; }
+  // The same job for one client under a new id that leads it to new work (the dialect says how). Kept with the client:
+  // others logging in must not push a job somebody is still mining out of the list.
+  cloneJob(c, job) { const j = this.dialect.clone(job, ++this.clone); c.clones.set(j.id, j); if (c.clones.size > 64) c.clones.delete(c.clones.keys().next().value); return j; }
+  // one client's trouble is that client's alone: the others still get their work
+  safely(c, f) { try { f(); } catch (e) { this.log(`stratum: ${c.remote} dropped: ${e.message}`); c.sock.destroy(); } }
   targetFor(d) { this.targets ??= new Map(); if (!this.targets.has(d)) { if (this.targets.size > 64) this.targets.clear(); this.targets.set(d, targetForDifficulty(d)); } return this.targets.get(d); }
   listen(port, host = '0.0.0.0') { return new Promise((res) => this.server.listen(port, host, () => res(this.server.address().port))); }
   close() { clearInterval(this.timer); for (const c of this.clients) c.sock.destroy(); this.server.close(); }
@@ -46,7 +51,7 @@ export class StratumServer {
   // a newer one; the caller decides how many to keep alive by calling retire().
   publish(job, clean) {
     this.job = job; this.jobs.set(job.id, job);
-    for (const c of this.clients) if (c.subscribed) this.notify(c, job, clean);
+    for (const c of this.clients) if (c.subscribed) this.safely(c, () => this.notify(c, job, clean));
   }
   retire(keep = 64) { const ids = [...this.jobs.keys()]; while (ids.length > keep) this.jobs.delete(ids.shift()); }
 
@@ -54,7 +59,7 @@ export class StratumServer {
     const addr = sock.remoteAddress ?? '';
     const same = [...this.clients].filter((x) => x.sock.remoteAddress === addr).length;
     if (this.clients.size >= this.maxClients || same >= this.maxPerAddress) { this.refused++; this.log(`stratum: ${addr} refused: ${this.clients.size >= this.maxClients ? 'max clients' : 'max per address'}`); return sock.destroy(); }
-    const c = { sock, buf: '', subscribed: false, user: null, en1: null, remote: `${sock.remoteAddress}:${sock.remotePort}`, diff: this.difficulty, fixedDiff: null, jobDiff: new Map(), jobWork: new Map(), work: null, since: Date.now(), sharesSince: 0, lastRetarget: Date.now() };
+    const c = { sock, buf: '', subscribed: false, user: null, en1: null, remote: `${sock.remoteAddress}:${sock.remotePort}`, diff: this.difficulty, fixedDiff: null, clones: new Map(), jobDiff: new Map(), jobWork: new Map(), work: null, since: Date.now(), sharesSince: 0, lastRetarget: Date.now() };
     this.clients.add(c);
     sock.setNoDelay?.(true); sock.setKeepAlive?.(true, 30000); // a dead peer behind a proxy must not look alive forever; a socket wrapped over WebSocket may lack these
     c.lastSeen = Date.now();
@@ -68,23 +73,41 @@ export class StratumServer {
       const rest = c.buf.trim(); if (rest.startsWith('{') && rest.endsWith('}')) { try { JSON.parse(rest); c.buf = ''; if (this.rawLog) this.log(`RAW IN  ${c.remote} (no newline): ${rest.slice(0, 300)}`); this.handle(c, rest); } catch {} }
       if (c.buf.length > this.maxLineBytes) { this.log(`stratum: ${c.remote} dropped: line over ${this.maxLineBytes} bytes`); return sock.destroy(); }
     });
-    sock.on('error', () => {}); sock.on('close', () => { this.clients.delete(c); this.log(`stratum: ${c.remote} closed`); });
+    sock.on('error', () => {}); sock.on('close', () => { clearTimeout(c.startTimer); this.clients.delete(c); this.log(`stratum: ${c.remote} closed${c.said && c.user == null ? ` without authorizing; it said${c.said}` : ''}`); });
     this.log(`stratum: ${c.remote} connected`);
   }
   send(c, obj) { if (this.rawLog) this.log(`RAW OUT ${c.remote}: ${JSON.stringify(obj).slice(0, 300)}`); if (!c.sock.destroyed) c.sock.write(JSON.stringify(obj) + '\n'); }
   reply(c, id, result) { this.send(c, { id, result, error: null }); }
   refuse(c, id, code, msg) { this.send(c, { id, result: null, error: [code, msg, null] }); }
 
+  // The first difficulty and job a connection gets, once it is known who it is: after authorize, or after a short
+  // wait for a miner that never sends one. Said earlier they would be the gateway's defaults, and some rented rigs
+  // leave a pool for good over a difficulty below their minimum, or over a job whose coinbase is replaced at once.
+  start(c) {
+    if (c.started || c.sock.destroyed) return; clearTimeout(c.startTimer);
+    this.onStart?.(c); this.pin(c); c.started = true; // settled first, said after
+    this.setDifficulty(c); this.renotify(c, true); // work of its own: a rig back on its old extranonce would repeat what it did
+  }
+  // A miner may ask to resume an extranonce1 it had (a marketplace proxy keeps its rig on it): it gets it when no
+  // other connection holds it. A new one is never one that is held.
+  sidFor(c, wanted) {
+    const held = (sid) => [...this.clients].some((o) => o !== c && o.sid === sid);
+    const ask = this.dialect.sidOf?.(wanted); if (ask && !held(ask)) return (c.sid = ask);
+    if (c.sid) return c.sid; // subscribing again changes nothing
+    do this.sid = (this.sid + 1) >>> 0; while (!this.sid || held(this.sid)); return (c.sid = this.sid);
+  }
+
   // A job may differ per client (its coinbase commits to the client's identity): job.variant(c) says how.
   notify(c, job, clean) {
+    if (!c.started) return;
     if (this.heldCpu(c)) { c.held = true; return; }
     c.held = false; c.notified = (c.notified ?? 0) + 1; c.jobDiff.set(job.id, c.diff); if (c.jobDiff.size > 128) { const old = c.jobDiff.keys().next().value; c.jobDiff.delete(old); c.jobWork.delete(old); } // must outlast the retained jobs, or an old job's share is judged at the wrong difficulty
     const v = job.variant ? job.variant(c) : job; c.work = v.key ?? null; c.jobWork.set(job.id, c.work);
     this.send(c, { id: null, method: 'mining.notify', params: this.dialect.notify(job, v, clean) });
   }
   // The current job again for one client, under a new id: after its identity changed, its coinbase did too.
-  renotify(c, clean = true) { if (this.job && c.subscribed) this.notify(c, this.cloneJob(this.job), clean); }
-  setDifficulty(c) { this.send(c, { id: null, method: 'mining.set_difficulty', params: [c.diff] }); }
+  renotify(c, clean = true) { if (this.job && c.started) this.notify(c, this.cloneJob(c, this.job), clean); }
+  setDifficulty(c) { if (c.started) this.send(c, { id: null, method: 'mining.set_difficulty', params: [c.diff] }); }
   // never above the network difficulty of the current job: a connection that hard would not submit the hash that is a block
   clamp(d) { const v = this.vardiff ?? { min: 1e-6, max: 1e9 }; return Math.max(v.min, Math.min(this.job?.netDiff ?? Infinity, v.max, Number(d) || this.difficulty)); } // the floor wins over the network cap: on regtest a block takes next to nothing
   // A new difficulty takes effect through a re-sent job under a fresh id, so shares for the old id are still judged at the old difficulty.
@@ -93,7 +116,7 @@ export class StratumServer {
     const from = c.diff; c.diff = d; this.setDifficulty(c);
     // clean: the miner must abandon work on jobs issued at the old target, or it keeps mining them
     // and every such share is judged at the old difficulty. cloneJob leads it to new work, so it is not deduped.
-    if (this.job && c.subscribed) this.notify(c, this.cloneJob(this.job), true);
+    this.renotify(c, true);
     this.log(`stratum: ${c.remote} difficulty ${from} → ${d} (${why})`);
     c.sharesSince = 0; c.lastRetarget = Date.now();
   }
@@ -129,19 +152,19 @@ export class StratumServer {
   async handle(c, line) {
     let m; try { m = JSON.parse(line); } catch { return this.refuse(c, null, 20, 'bad json'); }
     if (m === null || typeof m !== 'object') return this.refuse(c, null, 20, 'not a request');
+    // for the log if it leaves without authorizing. Only these two are quoted: anything else may carry a password
+    if (c.user == null && typeof m.method === 'string') c.said = `${c.said ?? ''} ${m.method.slice(0, 40)}${/^mining\.(subscribe|configure)$/.test(m.method) ? JSON.stringify(m.params ?? null).slice(0, 200) : ''}`.slice(-600);
     try { await this.request(c, m.id ?? null, m.method, Array.isArray(m.params) ? m.params : []); }
     catch (e) { this.log(`stratum: ${c.remote} ${String(line).slice(0, 100)}: ${e.message}`); this.refuse(c, m.id ?? null, 20, 'bad request'); }
   }
   async request(c, id, method, params) {
     switch (method) {
       case 'mining.subscribe': {
-        this.sid = (this.sid + 1) >>> 0;
-        c.agent = String(params[0] ?? '').slice(0, 100); c.subscribed = true;
-        this.reply(c, id, this.dialect.subscribe(c, this.sid)); // sets c.en1
-        // some authorize first: then its assignment, or its own d=, is known already and is the first it hears
-        // (the difficulty is always said once before any job: it may already be the right one, and then nothing else says it)
-        const sent = c.notified; this.setDifficulty(c); if (c.user != null) { this.onSubscribe?.(c); this.pin(c); }
-        if (c.notified === sent && this.job) this.notify(c, this.job, true);
+        c.agent = String(params[0] ?? '').slice(0, 100);
+        this.reply(c, id, this.dialect.subscribe(c, this.sidFor(c, params[1]))); c.subscribed = true; // sets c.en1
+        clearTimeout(c.startTimer);
+        if (c.started) { this.setDifficulty(c); this.renotify(c, true); } // again on the same connection: it waits for work
+        else if (c.user != null) this.start(c); else c.startTimer = setTimeout(() => this.safely(c, () => this.start(c)), this.startWait);
         this.log(`stratum: ${c.remote} subscribed (${c.agent}) extranonce1 ${c.en1}`);
         return;
       }
@@ -150,8 +173,10 @@ export class StratumServer {
         c.minerDiff = this.minimumOf(params[0], params[1]); const sent = c.notified;
         try { await this.onAuthorize?.(c, c.user, String(params[1] ?? '')); } catch (e) { this.log(`stratum: ${c.remote} authorize ${c.user}: ${e.message}`); return this.refuse(c, id, 24, e.message); }
         this.reply(c, id, true); this.log(`stratum: ${c.remote} authorized ${c.user}${c.identity ? ` as ${c.identity.mode} master ${c.identity.master.slice(0, 12)}…` : ''}`);
-        this.pin(c);
-        if (c.identity && this.job && c.notified === sent) this.renotify(c, true); // its coinbase changed with its identity
+        if (!c.started) { if (c.subscribed) this.start(c); }
+        else { this.pin(c); if (c.identity && this.job && c.notified === sent) this.renotify(c, true); } // its coinbase changed with its identity
+        // and again a little later: a proxy still setting up its rig when the first job arrived leaves it on an old one
+        if (!c.repeated) { c.repeated = true; for (const ms of this.repeatJob) setTimeout(() => { if (!c.sock.destroyed && c.started) this.safely(c, () => { this.setDifficulty(c); this.renotify(c, true); }); }, ms).unref(); }
         return;
       }
       case 'mining.suggest_difficulty': { const d = Math.max(this.clamp(Number(params[0])), this.clamp(c.minerDiff || 1e-9)); if (d > 0 && !this.assigned?.(c)) /* the pool's assignment is not the miner's to move */ { c.fixedDiff = d; this.setDiff(c, d, 'suggested by the miner'); } return this.reply(c, id, true); }
@@ -159,20 +184,22 @@ export class StratumServer {
       case 'mining.extranonce.subscribe': return this.reply(c, id, true);
       case 'mining.submit': {
         const [user, jobId] = params.map((p) => String(p ?? ''));
-        const job = this.jobs.get(jobId);
-        if (!job) { c.notFound = (c.notFound ?? 0) + 1; this.stale = (this.stale ?? 0) + 1;
+        const job = this.jobs.get(jobId) ?? c.clones.get(jobId);
+        if (!job) { c.notFound = (c.notFound ?? 0) + 1; this.stale = (this.stale ?? 0) + 1; c.lost = (c.lost ?? 0) + 1;
+          // a rig that keeps submitting a job it was never sent looks connected and earns nothing (#7): only its owner can restart it
+          if (c.lost >= STUCK && !c.stuck) { c.stuck = true; this.log(`stratum: ${c.remote} STUCK: ${c.lost} submits in a row for jobs it was not given, the last ${jobId.slice(0, 20)}, and none accepted since; the machine has to be restarted (${c.agent}, ${c.user})`); }
           if (c.notFound <= 3 || c.notFound % 100 === 0) this.log(`stratum: ${c.remote} job ${jobId} not found (${c.notFound} for this client; a marketplace counts these as rejects)`);
           return this.refuse(c, id, 21, 'job not found'); }
-        const parsed = this.dialect.submit(c, params);
+        c.lost = 0; const parsed = this.dialect.submit(c, params);
         if (parsed.error) return this.refuse(c, id, ...parsed.error);
         const { fields } = parsed;
         const diff = c.jobDiff.get(jobId) ?? c.diff, target = this.targetFor(diff);
         try {
           const r = await this.onShare({ job, work: c.jobWork.get(jobId), fields, user: c.user || user, client: c, diff, target });
           if (r.ok) {
-            this.reply(c, id, true); c.sharesSince++; this.floodGuard(c); this.retarget(c);
+            this.reply(c, id, true); if (c.stuck) { c.stuck = false; this.log(`stratum: ${c.remote} works again`); } c.sharesSince++; this.floodGuard(c); this.retarget(c);
             // a miner that mines one share per job and then waits (ratum's sia-test-miner) gets the same job again under a new id
-            if (this.oneSharePerJob(c) && this.job && !c.sock.destroyed) this.notify(c, this.cloneJob(this.job), false);
+            if (this.oneSharePerJob(c) && this.job && !c.sock.destroyed) this.renotify(c, false);
           } else this.refuse(c, id, r.code ?? 23, r.reason);
         } catch (e) { this.log(`stratum: share error ${e.message}`); this.refuse(c, id, 20, 'internal'); }
         return;
