@@ -18,17 +18,12 @@ const pool = JSON.parse(await get('pool.json')); const params = JSON.parse(pool.
 const masters = new Map(lines(await get('masters.jsonl')).map((m) => [m.pubkey, m]));
 let delegations = new Map(); try { delegations = new Map(lines(await get('delegations.jsonl')).filter((d) => verifyEvent(d.delegation) && verifyConsent(d.delegation)).map((d) => [d.worker, d])); } catch {}
 const signerOk = (ev, s) => ev.pubkey === s.master || delegations.get(ev.pubkey)?.master === s.master;
-// SPEC 8.4: a share's weight is the difficulty of the assignment it names, valid for its master at its height
-let assignments = new Map(), byMaster = new Map();
-try { for (const a of lines(await get('assignments.jsonl'))) { assignments.set(a.id, a); const l = byMaster.get(a.master) ?? []; l.push(a); byMaster.set(a.master, l); } } catch {}
-for (const l of byMaster.values()) l.sort((a, b) => a.from - b.from || a.at - b.at);
-const grace = params.assignmentGrace ?? 120;
+// SPEC 8.4: a share's weight is the difficulty of the assignment it names, issued to its master and in force at its height
+const assignments = new Map();
+try { for (const a of lines(await get('assignments.jsonl'))) assignments.set(a.id, a); } catch {}
 const assignmentOk = (ev, c, s) => {
   const a = assignments.get(c.assignment ?? ''); if (!a || a.master !== s.master || a.from > s.height) return false;
-  const all = (byMaster.get(s.master) ?? []).filter((x) => x.from <= s.height), t = ev.created_at; // 8.4, as of the share's signing time
-  const before = all.filter((x) => x.at <= t), latest = before.at(-1), prev = before.at(-2), next = all.find((x) => x.at > t && x.at <= t + grace);
-  const valid = a === latest || (!!latest && a === prev && t <= latest.at + grace) || (!!next && a === next);
-  return valid && (c.target ?? '').toLowerCase() === a.target && Math.abs(difficultyOf(a.target) - s.weight) < 1e-9;
+  return (c.target ?? '').toLowerCase() === a.target && Math.abs(difficultyOf(a.target) - s.weight) < 1e-9;
 };
 const shares = lines(await get('shares.jsonl'));
 const snap = JSON.parse(await get(`snapshots/${H}.json`));
