@@ -15,9 +15,9 @@ import { siaDialect } from './lib/dialect-sia.mjs';
 const floor3 = (d) => { const r = Number(d.toPrecision(3)); return r > d * (1 + 1e-9) ? Number((r - 10 ** (Math.floor(Math.log10(d)) - 2)).toPrecision(3)) : r; };
 
 export class StratumServer {
-  constructor({ onShare, onAuthorize = null, onMethod = null, difficulty = 1, vardiff = null, log = console.log, maxClients = 1024, maxLineBytes = 16384, maxPerAddress = 64, idleSeconds = 1800, rawLog = false, dialect = siaDialect }) {
+  constructor({ onShare, onAuthorize = null, onMethod = null, onSubscribe = null, assigned = null, difficulty = 1, vardiff = null, log = console.log, maxClients = 1024, maxLineBytes = 16384, maxPerAddress = 64, idleSeconds = 1800, rawLog = false, dialect = siaDialect }) {
     this.dialect = dialect;
-    this.onShare = onShare; this.onAuthorize = onAuthorize; this.onMethod = onMethod; this.difficulty = difficulty; this.log = log;
+    this.onShare = onShare; this.onAuthorize = onAuthorize; this.onMethod = onMethod; this.onSubscribe = onSubscribe; this.assigned = assigned; this.difficulty = difficulty; this.log = log;
     this.maxClients = maxClients; this.maxLineBytes = maxLineBytes; this.maxPerAddress = maxPerAddress; this.refused = 0;
     // a rig spreads its hash over several sockets, so any one of them can be legitimately quiet for
     // minutes. Only a much longer silence means a dead peer behind a proxy.
@@ -78,7 +78,7 @@ export class StratumServer {
   // A job may differ per client (its coinbase commits to the client's identity): job.variant(c) says how.
   notify(c, job, clean) {
     if (this.heldCpu(c)) { c.held = true; return; }
-    c.held = false; c.jobDiff.set(job.id, c.diff); if (c.jobDiff.size > 128) { const old = c.jobDiff.keys().next().value; c.jobDiff.delete(old); c.jobWork.delete(old); } // must outlast the retained jobs, or an old job's share is judged at the wrong difficulty
+    c.held = false; c.notified = (c.notified ?? 0) + 1; c.jobDiff.set(job.id, c.diff); if (c.jobDiff.size > 128) { const old = c.jobDiff.keys().next().value; c.jobDiff.delete(old); c.jobWork.delete(old); } // must outlast the retained jobs, or an old job's share is judged at the wrong difficulty
     const v = job.variant ? job.variant(c) : job; c.work = v.key ?? null; c.jobWork.set(job.id, c.work);
     this.send(c, { id: null, method: 'mining.notify', params: this.dialect.notify(job, v, clean) });
   }
@@ -117,9 +117,12 @@ export class StratumServer {
     if (d / c.diff > 1.4 || d / c.diff < 0.7) this.setDiff(c, d, `${c.sharesSince} shares in ${elapsed.toFixed(0)} s`);
     else { c.sharesSince = 0; c.lastRetarget = now; }
   }
-  parseFixed(user, pass) {
+  // without an assignment a miner's d= is its difficulty
+  pin(c) { if (c.minerDiff && !this.assigned?.(c)) { c.fixedDiff = this.clamp(c.minerDiff); this.setDiff(c, c.fixedDiff, 'fixed by the miner'); } }
+  // a miner's d=, as it said it: the lowest difficulty it accepts from a pool, or what it is pinned at without one
+  minimumOf(user, pass) {
     const m = /(?:^|[,;\s])d=([0-9.eE+-]+)/.exec(String(pass ?? '')) ?? /,d=([0-9.eE+-]+)/.exec(String(user ?? ''));
-    return m ? this.clamp(Number(m[1])) : null;
+    const d = m ? Number(m[1]) : 0; return d > 0 && Number.isFinite(d) ? Number(d.toPrecision(3)) : 0;
   }
 
   // whatever a miner sends, the answer is at worst a refusal: nothing it says may stop the gateway
@@ -135,20 +138,23 @@ export class StratumServer {
         this.sid = (this.sid + 1) >>> 0;
         c.agent = String(params[0] ?? '').slice(0, 100); c.subscribed = true;
         this.reply(c, id, this.dialect.subscribe(c, this.sid)); // sets c.en1
-        this.setDifficulty(c);
-        if (this.job) this.notify(c, this.job, true);
+        // some authorize first: then its assignment, or its own d=, is known already and is the first it hears
+        // (the difficulty is always said once before any job: it may already be the right one, and then nothing else says it)
+        const sent = c.notified; this.setDifficulty(c); if (c.user != null) { this.onSubscribe?.(c); this.pin(c); }
+        if (c.notified === sent && this.job) this.notify(c, this.job, true);
         this.log(`stratum: ${c.remote} subscribed (${c.agent}) extranonce1 ${c.en1}`);
         return;
       }
       case 'mining.authorize': {
         c.user = String(params[0] ?? '').replace(/,d=[^,]*/, '');
+        c.minerDiff = this.minimumOf(params[0], params[1]); const sent = c.notified;
         try { await this.onAuthorize?.(c, c.user, String(params[1] ?? '')); } catch (e) { this.log(`stratum: ${c.remote} authorize ${c.user}: ${e.message}`); return this.refuse(c, id, 24, e.message); }
         this.reply(c, id, true); this.log(`stratum: ${c.remote} authorized ${c.user}${c.identity ? ` as ${c.identity.mode} master ${c.identity.master.slice(0, 12)}…` : ''}`);
-        const fixed = this.parseFixed(params[0], params[1]); if (fixed) { c.fixedDiff = fixed; this.setDiff(c, fixed, 'fixed by the miner'); }
-        else if (c.identity && this.job) this.renotify(c, true);
+        this.pin(c);
+        if (c.identity && this.job && c.notified === sent) this.renotify(c, true); // its coinbase changed with its identity
         return;
       }
-      case 'mining.suggest_difficulty': { const d = this.clamp(Number(params[0])); if (d > 0) { c.fixedDiff = d; this.setDiff(c, d, 'suggested by the miner'); } return this.reply(c, id, true); }
+      case 'mining.suggest_difficulty': { const d = Math.max(this.clamp(Number(params[0])), this.clamp(c.minerDiff || 1e-9)); if (d > 0 && !this.assigned?.(c)) /* the pool's assignment is not the miner's to move */ { c.fixedDiff = d; this.setDiff(c, d, 'suggested by the miner'); } return this.reply(c, id, true); }
       case 'mining.configure': return this.reply(c, id, this.dialect.configure(c, params));
       case 'mining.extranonce.subscribe': return this.reply(c, id, true);
       case 'mining.submit': {

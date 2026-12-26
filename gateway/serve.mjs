@@ -17,7 +17,8 @@
 //
 // --diff D         the difficulty every miner starts at (ratum's convention: 1 expects 2^32 hashes).
 // --vardiff        on by default: each connection's difficulty moves so it sends a share about
-//                  every --vardiff-target seconds. A miner pins its own with d=<n> in the password.
+//                  every --vardiff-target seconds. A miner sets its own with d=<n> in the password:
+//                  without a pool it is pinned there, with one it is the least the pool assigns it.
 //
 // --pool URL       a datstr coordinator. The gateway signs shares with its worker key, follows
 //                  the coordinator's coinbase split, and falls back to solo work while it is
@@ -91,21 +92,30 @@ if ((DESCRIPTOR && !DELEGATION) || (!DESCRIPTOR && DELEGATION)) throw new Error(
 const MASTER = DESCRIPTOR ? DESCRIPTOR.pubkey : WORKER;
 const MASTER_PAYOUT = DESCRIPTOR ? (contentOf(DESCRIPTOR)?.payout?.[NETWORK] ?? '').toLowerCase() : payScripts[0];
 if (DESCRIPTOR && !MASTER_PAYOUT) throw new Error(`--descriptor has no payout for ${NETWORK}`);
-const descriptor = () => DESCRIPTOR ?? signEvent(KEY, { kind: 33401, tags: [['d', WORKER], ['chain', NETWORK]], content: { chain: NETWORK, payout: { [NETWORK]: payScripts[0] } } });
+// the lowest difficulty this gateway serves, when it was given one: stated to the pool, which weighs work at what it assigned (SPEC 8.4)
+const FLOOR = args['vardiff-min'] != null && VARDIFF ? VARDIFF.min : 0;
+const descriptor = () => DESCRIPTOR ?? signEvent(KEY, { kind: 33401, tags: [['d', WORKER], ['chain', NETWORK]], content: { chain: NETWORK, payout: { [NETWORK]: payScripts[0] }, ...(FLOOR ? { minDifficulty: FLOOR } : {}) } });
 // --- identities (SPEC 7): the gateway's own, one per address a client brings, one per delegating master ---
 const gatewayIdentity = { mode: 'gateway', key: KEY, pubkey: WORKER, master: MASTER, payout: MASTER_PAYOUT, address: payAddrs[0], get descriptor() { return descriptor(); }, delegation: DELEGATION };
 const identities = new Map(); // master pubkey → identity, every one the pool has been told about
 // SPEC 8.4: the pool's assignment per master fixes the target its shares are judged and weighed at
 const assignments = new Map(); // master pubkey → { id, target, targetBytes, diff, from }
 const masterOf = (c) => c.identity?.master ?? MASTER;
-// the assignment is the floor of a connection's difficulty: local vardiff may run above it, never below
 // a pooled connection mines at its master's assignment: the coordinator's vardiff is the vardiff, and a brief
-// flood at a low assignment is the signal it needs to jump; the gateway's flood guard only keeps the process alive
-// what a client's work commits to: its identity's worker and the assignment it is weighed by
+// flood at a low assignment is the signal it needs to jump; the gateway's flood guard only keeps the process alive.
+// It is always pinned there: left on local vardiff it would drift above its assignment and be under-credited (#6).
+// The miner's own minimum is in the assignment already. Where the pool cannot know it (a delegated miner states it in
+// the descriptor it signs itself; an older coordinator), the assignment still holds: work above it is not credited.
+// What a client's work commits to is its identity's worker and the assignment it is weighed by, so the same
+// difficulty under another assignment is other work all the same.
 const workKey = (id, a) => `${id.pubkey}:${id.payout}:${a?.id ?? 'none'}`;
-function applyAssignment(c) { const a = assignments.get(masterOf(c)); if (!a || !c.subscribed) return; const d = Math.max(stratum.vardiff?.min ?? 0, Math.min(a.diff, current?.netDiff ?? Infinity)); c.floorDiff = null; c.fixedDiff = d; stratum.setDiff(c, d, 'pool assignment');
-  // the same difficulty under another assignment is other work all the same
-  if (current && current.splitId !== 'solo' && a.from <= current.height && c.work !== workKey(c.identity ?? gatewayIdentity, a)) stratum.renotify(c, true); }
+function applyAssignment(c) {
+  const a = assignments.get(masterOf(c)); if (!a || !c.subscribed) return;
+  const d = Math.max(stratum.vardiff?.min ?? 0, Math.min(a.diff, current?.netDiff ?? Infinity));
+  if (c.minerDiff > a.diff * 1.01 && !c.warned) { c.warned = true; log(`stratum: ${c.remote} asked for ${c.minerDiff} or more and is assigned ${a.diff}`); }
+  c.floorDiff = null; c.fixedDiff = d; stratum.setDiff(c, d, 'pool assignment');
+  if (current && current.splitId !== 'solo' && a.from <= current.height && c.work !== workKey(c.identity ?? gatewayIdentity, a)) stratum.renotify(c, true);
+}
 function onAssignment(ev) {
   if (!ev || ev.kind !== 23402 || !verifyEvent(ev) || (pool.pubkey && ev.pubkey !== pool.pubkey)) return log('pool: assignment with a bad signature ignored');
   const c = contentOf(ev); if (!c || c.chain !== NETWORK || !/^[0-9a-f]{64}$/i.test(c.target ?? '') || !/^[0-9a-f]{64}$/i.test(c.master ?? '')) return log('pool: malformed assignment ignored');
@@ -116,11 +126,15 @@ function onAssignment(ev) {
   for (const cl of stratum.clients) if (masterOf(cl) === a.master) applyAssignment(cl);
 }
 function poolRegister(id) { if (id.master === MASTER) return; poolSend({ type: 'register', descriptor: id.descriptor, ...(id.delegation ? { delegation: id.delegation } : {}) }); }
-function identityForAddress(address) {
+const roundUp = (d) => { const e = 10 ** Math.floor(Math.log10(d)), m = d / e; return Number(((m <= 1.0001 ? 1 : m <= 2.0001 ? 2 : m <= 5.0001 ? 5 : 10) * e).toPrecision(3)); };
+function identityForAddress(address, minimum = 0) {
+  // the gateway's own floor covers a lower one; rounded up to 1, 2 or 5 times a power of ten, so that an address
+  // has a few dozen identities at most, whatever its clients send
+  minimum = minimum > Math.max(FLOOR, VARDIFF?.min ?? 0.0001) ? roundUp(Math.min(minimum, 1e8)) : 0;
   const spk = script.addressToScript(address, k.params); if (!spk) return null;
-  for (const id of identities.values()) if (id.mode === 'address' && id.address === address) return id;
-  const id = addressIdentity({ hash, gatewayKey: KEY, chain: NETWORK, address, payout: spk });
-  identities.set(id.master, id); poolRegister(id); log(`identity: address ${address.slice(0, 14)}… mines as worker ${id.pubkey.slice(0, 12)}…, paid there`);
+  for (const id of identities.values()) if (id.mode === 'address' && id.address === address && id.minimum === minimum) return id;
+  const id = addressIdentity({ hash, gatewayKey: KEY, chain: NETWORK, address, payout: spk, minimum, floor: FLOOR });
+  identities.set(id.master, id); poolRegister(id); log(`identity: address ${address.slice(0, 14)}… mines as worker ${id.pubkey.slice(0, 12)}…, paid there${minimum ? `, at difficulty ${minimum} or more` : ''}`);
   return id;
 }
 function identityForDelegation(desc, deleg) {
@@ -145,7 +159,7 @@ function poolConnect() {
   if (!pool.url) return;
   let ws; try { ws = new WebSocket(pool.url); } catch (e) { log(`pool: ${e.message}`); return setTimeout(poolConnect, pool.backoff); }
   pool.ws = ws;
-  ws.onopen = () => { pool.connected = true; pool.backoff = 1000; log(`pool: connected to ${pool.url} as worker ${WORKER.slice(0, 16)}…${DESCRIPTOR ? ` for master ${MASTER.slice(0, 16)}…` : ''}`); ws.send(JSON.stringify({ type: 'hello', auth: signAuth(KEY, pool.url), descriptor: descriptor(), ...(DELEGATION ? { delegation: DELEGATION } : {}), agent: VERSION })); for (const id of identities.values()) poolRegister(id); };
+  ws.onopen = () => { pool.connected = true; pool.backoff = 1000; log(`pool: connected to ${pool.url} as worker ${WORKER.slice(0, 16)}…${DESCRIPTOR ? ` for master ${MASTER.slice(0, 16)}…` : ''}`); ws.send(JSON.stringify({ type: 'hello', auth: signAuth(KEY, pool.url), descriptor: descriptor(), ...(DELEGATION ? { delegation: DELEGATION } : {}), agent: VERSION })); const here = new Set([...stratum.clients].map(masterOf)); for (const m of [...identities.keys()]) if (!here.has(m)) identities.delete(m); /* only who is connected is told again */ for (const id of identities.values()) poolRegister(id); };
   ws.onmessage = async (e) => {
     const raw = typeof e.data === 'string' ? e.data : e.data instanceof Blob ? await e.data.text() : Buffer.from(e.data).toString();
     let m; try { m = JSON.parse(raw); } catch { return; }
@@ -259,7 +273,12 @@ async function submitBlock({ job, hex, hash, user, master, coinbase, block }) {
 }
 const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['raw-log'], idleSeconds: Number(args['idle-seconds'] ?? 1800), difficulty: DIFF, vardiff: VARDIFF, log, maxClients: Number(args['max-clients'] ?? 1024),
   // a username that is a payable address makes the client its own identity, paid there (SPEC 7)
-  onAuthorize: async (c, user) => { const addr = user.split('.')[0].trim(); const id = addr ? identityForAddress(addr) : null; if (id) c.identity = id; applyAssignment(c); },
+  onAuthorize: async (c, user) => { const addr = user.split('.')[0].trim(); let id = addr ? identityForAddress(addr, c.minerDiff) : null;
+    // a miner of the gateway's own that states a minimum: an identity for it too, paid where the gateway is
+    if (!id && c.minerDiff > FLOOR && pool.url && !DESCRIPTOR) id = identityForAddress(payAddrs[0], c.minerDiff);
+    c.identity = id ?? undefined; applyAssignment(c); },
+  onSubscribe: (c) => applyAssignment(c),
+  assigned: (c) => pool.connected && assignments.has(masterOf(c)),
   // the miner page's identity flow (xlogin): which worker this gateway derives for a master, then the signed descriptor and delegation
   onMethod: async (c, method, params) => {
     if (method === 'mining.datstr_worker') {

@@ -13,10 +13,12 @@ export function deriveWorker(hash, gatewayKeyHex, label) {
   return { key, pubkey: pubkeyOf(key) };
 }
 
-export function addressIdentity({ hash, gatewayKey, chain, address, payout }) {
-  const w = deriveWorker(hash, gatewayKey, `addr:${chain}:${address}`);
-  const descriptor = signEvent(w.key, { kind: 33401, tags: [['d', w.pubkey], ['chain', chain]], content: { chain, payout: { [chain]: payout } } });
-  return { mode: 'address', key: w.key, pubkey: w.pubkey, master: w.pubkey, payout, address, descriptor, delegation: null };
+// With a minimum difficulty the client is an identity of its own, paid at the same address: the pool assigns
+// difficulty per master, so one machine's minimum never becomes that of the others at the address.
+export function addressIdentity({ hash, gatewayKey, chain, address, payout, minimum = 0, floor = 0 }) {
+  const w = deriveWorker(hash, gatewayKey, `addr:${chain}:${address}${minimum ? `:min:${minimum}` : ''}`), least = Math.max(minimum, floor);
+  const descriptor = signEvent(w.key, { kind: 33401, tags: [['d', w.pubkey], ['chain', chain]], content: { chain, payout: { [chain]: payout }, ...(least ? { minDifficulty: least } : {}) } });
+  return { mode: 'address', key: w.key, pubkey: w.pubkey, master: w.pubkey, payout, address, minimum, descriptor, delegation: null };
 }
 
 // The worker a master would delegate to on this gateway: what the miner page asks for before signing.
