@@ -11,6 +11,9 @@ import { siaDialect } from './lib/dialect-sia.mjs';
 // `d=<n>` in the password or after a comma in the username, or ask with
 // mining.suggest_difficulty. The difficulty a share is judged at is the one its job was sent
 // at: a change re-sends the current job under a new id, so ids pin difficulties.
+// three significant digits, rounded down: a hair above the assignment, or above what a block takes, is work lost
+const floor3 = (d) => { const r = Number(d.toPrecision(3)); return r > d * (1 + 1e-9) ? Number((r - 10 ** (Math.floor(Math.log10(d)) - 2)).toPrecision(3)) : r; };
+
 export class StratumServer {
   constructor({ onShare, onAuthorize = null, onMethod = null, onSubscribe = null, assigned = null, difficulty = 1, vardiff = null, log = console.log, maxClients = 1024, maxLineBytes = 16384, maxPerAddress = 64, idleSeconds = 1800, rawLog = false, dialect = siaDialect }) {
     this.dialect = dialect;
@@ -86,7 +89,7 @@ export class StratumServer {
   clamp(d) { const v = this.vardiff ?? { min: 1e-6, max: 1e9 }; return Math.max(v.min, Math.min(this.job?.netDiff ?? Infinity, v.max, Number(d) || this.difficulty)); } // the floor wins over the network cap: on regtest a block takes next to nothing
   // A new difficulty takes effect through a re-sent job under a fresh id, so shares for the old id are still judged at the old difficulty.
   setDiff(c, d, why) {
-    d = Number(d.toPrecision(3)); if (d === c.diff) return;
+    d = floor3(d); if (d === c.diff) return;
     const from = c.diff; c.diff = d; this.setDifficulty(c);
     // clean: the miner must abandon work on jobs issued at the old target, or it keeps mining them
     // and every such share is judged at the old difficulty. cloneJob leads it to new work, so it is not deduped.
@@ -136,8 +139,9 @@ export class StratumServer {
         c.agent = String(params[0] ?? '').slice(0, 100); c.subscribed = true;
         this.reply(c, id, this.dialect.subscribe(c, this.sid)); // sets c.en1
         // some authorize first: then its assignment, or its own d=, is known already and is the first it hears
-        const sent = c.notified; if (c.user != null) { this.onSubscribe?.(c); this.pin(c); }
-        if (c.notified === sent) { this.setDifficulty(c); if (this.job) this.notify(c, this.job, true); }
+        // (the difficulty is always said once before any job: it may already be the right one, and then nothing else says it)
+        const sent = c.notified; this.setDifficulty(c); if (c.user != null) { this.onSubscribe?.(c); this.pin(c); }
+        if (c.notified === sent && this.job) this.notify(c, this.job, true);
         this.log(`stratum: ${c.remote} subscribed (${c.agent}) extranonce1 ${c.en1}`);
         return;
       }

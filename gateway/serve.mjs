@@ -108,7 +108,7 @@ const masterOf = (c) => c.identity?.master ?? MASTER;
 // the descriptor it signs itself; an older coordinator), the assignment still holds: work above it is not credited.
 // What a client's work commits to is its identity's worker and the assignment it is weighed by, so the same
 // difficulty under another assignment is other work all the same.
-const workKey = (id, a) => `${id.pubkey}:${a?.id ?? 'none'}`;
+const workKey = (id, a) => `${id.pubkey}:${id.payout}:${a?.id ?? 'none'}`;
 function applyAssignment(c) {
   const a = assignments.get(masterOf(c)); if (!a || !c.subscribed) return;
   const d = Math.max(stratum.vardiff?.min ?? 0, Math.min(a.diff, current?.netDiff ?? Infinity));
@@ -130,7 +130,7 @@ const roundUp = (d) => { const e = 10 ** Math.floor(Math.log10(d)), m = d / e; r
 function identityForAddress(address, minimum = 0) {
   // the gateway's own floor covers a lower one; rounded up to 1, 2 or 5 times a power of ten, so that an address
   // has a few dozen identities at most, whatever its clients send
-  minimum = minimum > FLOOR ? roundUp(minimum) : 0;
+  minimum = minimum > Math.max(FLOOR, VARDIFF?.min ?? 0.0001) ? roundUp(Math.min(minimum, 1e8)) : 0;
   const spk = script.addressToScript(address, k.params); if (!spk) return null;
   for (const id of identities.values()) if (id.mode === 'address' && id.address === address && id.minimum === minimum) return id;
   const id = addressIdentity({ hash, gatewayKey: KEY, chain: NETWORK, address, payout: spk, minimum, floor: FLOOR });
@@ -159,7 +159,7 @@ function poolConnect() {
   if (!pool.url) return;
   let ws; try { ws = new WebSocket(pool.url); } catch (e) { log(`pool: ${e.message}`); return setTimeout(poolConnect, pool.backoff); }
   pool.ws = ws;
-  ws.onopen = () => { pool.connected = true; pool.backoff = 1000; log(`pool: connected to ${pool.url} as worker ${WORKER.slice(0, 16)}…${DESCRIPTOR ? ` for master ${MASTER.slice(0, 16)}…` : ''}`); ws.send(JSON.stringify({ type: 'hello', auth: signAuth(KEY, pool.url), descriptor: descriptor(), ...(DELEGATION ? { delegation: DELEGATION } : {}), agent: VERSION })); for (const id of identities.values()) poolRegister(id); };
+  ws.onopen = () => { pool.connected = true; pool.backoff = 1000; log(`pool: connected to ${pool.url} as worker ${WORKER.slice(0, 16)}…${DESCRIPTOR ? ` for master ${MASTER.slice(0, 16)}…` : ''}`); ws.send(JSON.stringify({ type: 'hello', auth: signAuth(KEY, pool.url), descriptor: descriptor(), ...(DELEGATION ? { delegation: DELEGATION } : {}), agent: VERSION })); const here = new Set([...stratum.clients].map(masterOf)); for (const m of [...identities.keys()]) if (!here.has(m)) identities.delete(m); /* only who is connected is told again */ for (const id of identities.values()) poolRegister(id); };
   ws.onmessage = async (e) => {
     const raw = typeof e.data === 'string' ? e.data : e.data instanceof Blob ? await e.data.text() : Buffer.from(e.data).toString();
     let m; try { m = JSON.parse(raw); } catch { return; }

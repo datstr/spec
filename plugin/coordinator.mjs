@@ -348,7 +348,9 @@ export class Coordinator {
   }
 
   async share(conn, ev) {
-    const r = await this.verify(ev);
+    let r = await this.verify(ev);
+    // verifying may wait for the node: of the same hash sent over many connections at once, one is credited
+    if (r.ok) { if (this.seen.has(r.hash)) r = { ok: false, code: 'duplicate' }; else this.seen.add(r.hash); }
     if (!r.ok) {
       this.stats.rejected++; this.stats.byCode[r.code] = (this.stats.byCode[r.code] ?? 0) + 1;
       this.log(`share ${ev?.id?.slice(0, 12)}… refused: ${r.code}${r.detail ? ' (' + r.detail + ')' : ''}`);
@@ -356,7 +358,7 @@ export class Coordinator {
     }
     if (r.splitId === 'solo') { // a receipt: verified, kept, never in the window
       const rec = { id: ev.id, master: r.master, worker: r.worker, height: r.height, hash: r.hash, at: Math.floor(Date.now() / 1000) };
-      this.seen.add(r.hash); this.stats.receipts++; this.recentReceipts.push({ master: r.master, at: rec.at }); if (this.recentReceipts.length > 5000) this.recentReceipts.splice(0, 1000);
+      this.stats.receipts++; this.recentReceipts.push({ master: r.master, at: rec.at }); if (this.recentReceipts.length > 5000) this.recentReceipts.splice(0, 1000);
       await appendFile(`${this.dataDir}/receipts.jsonl`, JSON.stringify(rec) + '\n');
       await writeFile(`${this.dataDir}/shares/${ev.id}.json`, JSON.stringify(ev));
       conn.send({ type: 'ack', event: signEvent(this.key, { kind: KIND.ack, tags: [['e', ev.id]], content: { share: ev.id, result: 'ok', weight: 0, seq: null, receipt: true } }) });
@@ -365,7 +367,7 @@ export class Coordinator {
       return;
     }
     const rec = { seq: this.shares.length + 1, id: ev.id, master: r.master, worker: r.worker, weight: r.weight, height: r.height, hash: r.hash, split: r.splitId, assignment: r.assignment, at: Math.floor(Date.now() / 1000) };
-    this.shares.push(rec); this.seen.add(r.hash); this.stats.shares++;
+    this.shares.push(rec); this.stats.shares++;
     await appendFile(`${this.dataDir}/shares.jsonl`, JSON.stringify(rec) + '\n');
     await writeFile(`${this.dataDir}/shares/${ev.id}.json`, JSON.stringify(ev));
     const ack = signEvent(this.key, { kind: KIND.ack, tags: [['e', ev.id]], content: { share: ev.id, result: 'ok', weight: r.weight, seq: rec.seq } });
