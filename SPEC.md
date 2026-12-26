@@ -248,8 +248,8 @@ signs for itself carries the address's script. A username that is not an address
 the gateway's own identity.
 
 A client that brings an address and a minimum difficulty (`d=<n>`, below) is a worker of its
-own, derived with `":min:" ‖ n` after the address and paid at the same address; its
-descriptor states `minDifficulty`. The coordinator assigns difficulty per master, so
+own, derived with `":min:" ‖ n` after the address (`n` rounded up to 1, 2 or 5 times a power
+of ten) and paid at the same address; its descriptor states `minDifficulty`. The coordinator assigns difficulty per master, so
 keeping the two apart means a large machine's minimum never becomes that of a small one at
 the same address, nor lets anyone raise it by connecting with somebody else's address.
 

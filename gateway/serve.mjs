@@ -104,12 +104,12 @@ const masterOf = (c) => c.identity?.master ?? MASTER;
 // a pooled connection mines at its master's assignment: the coordinator's vardiff is the vardiff, and a brief
 // flood at a low assignment is the signal it needs to jump; the gateway's flood guard only keeps the process alive.
 // It is always pinned there: left on local vardiff it would drift above its assignment and be under-credited (#6).
-// The miner's own minimum is in the assignment already, unless the pool does not know it (a delegated miner, an
-// older coordinator); then the minimum still holds, a machine that refuses the work earns nothing at all.
+// The miner's own minimum is in the assignment already. Where the pool cannot know it (a delegated miner states it in
+// the descriptor it signs itself; an older coordinator), the assignment still holds: work above it is not credited.
 function applyAssignment(c) {
   const a = assignments.get(masterOf(c)); if (!a || !c.subscribed) return;
-  const d = Math.max(stratum.vardiff?.min ?? 0, Math.min(Math.max(a.diff, c.minerDiff ?? 0), current?.netDiff ?? Infinity));
-  if (d > a.diff * 1.01 && c.warned !== a.id) { c.warned = a.id; log(`stratum: ${c.remote} mines at ${d}, its minimum, and is credited at ${a.diff}: the pool does not know the minimum`); }
+  const d = Math.max(stratum.vardiff?.min ?? 0, Math.min(a.diff, current?.netDiff ?? Infinity));
+  if (c.minerDiff > a.diff * 1.01 && !c.warned) { c.warned = true; log(`stratum: ${c.remote} asked for ${c.minerDiff} or more and is assigned ${a.diff}`); }
   c.floorDiff = null; c.fixedDiff = d; stratum.setDiff(c, d, 'pool assignment');
 }
 function onAssignment(ev) {
@@ -122,8 +122,11 @@ function onAssignment(ev) {
   for (const cl of stratum.clients) if (masterOf(cl) === a.master) applyAssignment(cl);
 }
 function poolRegister(id) { if (id.master === MASTER) return; poolSend({ type: 'register', descriptor: id.descriptor, ...(id.delegation ? { delegation: id.delegation } : {}) }); }
+const roundUp = (d) => { const e = 10 ** Math.floor(Math.log10(d)), m = d / e; return Number(((m <= 1.0001 ? 1 : m <= 2.0001 ? 2 : m <= 5.0001 ? 5 : 10) * e).toPrecision(3)); };
 function identityForAddress(address, minimum = 0) {
-  if (!(minimum > FLOOR)) minimum = 0; // the gateway's own floor covers it
+  // the gateway's own floor covers a lower one; rounded up to 1, 2 or 5 times a power of ten, so that an address
+  // has a few dozen identities at most, whatever its clients send
+  minimum = minimum > FLOOR ? roundUp(minimum) : 0;
   const spk = script.addressToScript(address, k.params); if (!spk) return null;
   for (const id of identities.values()) if (id.mode === 'address' && id.address === address && id.minimum === minimum) return id;
   const id = addressIdentity({ hash, gatewayKey: KEY, chain: NETWORK, address, payout: spk, minimum, floor: FLOOR });
@@ -263,7 +266,11 @@ async function submitBlock({ job, hex, hash, user, master, coinbase, block }) {
 }
 const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['raw-log'], idleSeconds: Number(args['idle-seconds'] ?? 1800), difficulty: DIFF, vardiff: VARDIFF, log, maxClients: Number(args['max-clients'] ?? 1024),
   // a username that is a payable address makes the client its own identity, paid there (SPEC 7)
-  onAuthorize: async (c, user) => { const addr = user.split('.')[0].trim(); const id = addr ? identityForAddress(addr, c.minerDiff) : null; if (id) c.identity = id; applyAssignment(c); },
+  onAuthorize: async (c, user) => { const addr = user.split('.')[0].trim(); let id = addr ? identityForAddress(addr, c.minerDiff) : null;
+    // a miner of the gateway's own that states a minimum: an identity for it too, paid where the gateway is
+    if (!id && c.minerDiff > FLOOR && pool.url && !DESCRIPTOR) id = identityForAddress(payAddrs[0], c.minerDiff);
+    c.identity = id ?? undefined; applyAssignment(c); },
+  onSubscribe: (c) => applyAssignment(c),
   assigned: (c) => pool.connected && assignments.has(masterOf(c)),
   // the miner page's identity flow (xlogin): which worker this gateway derives for a master, then the signed descriptor and delegation
   onMethod: async (c, method, params) => {

@@ -12,9 +12,9 @@ import { siaDialect } from './lib/dialect-sia.mjs';
 // mining.suggest_difficulty. The difficulty a share is judged at is the one its job was sent
 // at: a change re-sends the current job under a new id, so ids pin difficulties.
 export class StratumServer {
-  constructor({ onShare, onAuthorize = null, onMethod = null, assigned = null, difficulty = 1, vardiff = null, log = console.log, maxClients = 1024, maxLineBytes = 16384, maxPerAddress = 64, idleSeconds = 1800, rawLog = false, dialect = siaDialect }) {
+  constructor({ onShare, onAuthorize = null, onMethod = null, onSubscribe = null, assigned = null, difficulty = 1, vardiff = null, log = console.log, maxClients = 1024, maxLineBytes = 16384, maxPerAddress = 64, idleSeconds = 1800, rawLog = false, dialect = siaDialect }) {
     this.dialect = dialect;
-    this.onShare = onShare; this.onAuthorize = onAuthorize; this.onMethod = onMethod; this.assigned = assigned; this.difficulty = difficulty; this.log = log;
+    this.onShare = onShare; this.onAuthorize = onAuthorize; this.onMethod = onMethod; this.onSubscribe = onSubscribe; this.assigned = assigned; this.difficulty = difficulty; this.log = log;
     this.maxClients = maxClients; this.maxLineBytes = maxLineBytes; this.maxPerAddress = maxPerAddress; this.refused = 0;
     // a rig spreads its hash over several sockets, so any one of them can be legitimately quiet for
     // minutes. Only a much longer silence means a dead peer behind a proxy.
@@ -114,6 +114,8 @@ export class StratumServer {
     if (d / c.diff > 1.4 || d / c.diff < 0.7) this.setDiff(c, d, `${c.sharesSince} shares in ${elapsed.toFixed(0)} s`);
     else { c.sharesSince = 0; c.lastRetarget = now; }
   }
+  // without an assignment a miner's d= is its difficulty
+  pin(c) { if (c.minerDiff && !this.assigned?.(c)) { c.fixedDiff = this.clamp(c.minerDiff); this.setDiff(c, c.fixedDiff, 'fixed by the miner'); } }
   // a miner's d=, as it said it: the lowest difficulty it accepts from a pool, or what it is pinned at without one
   minimumOf(user, pass) {
     const m = /(?:^|[,;\s])d=([0-9.eE+-]+)/.exec(String(pass ?? '')) ?? /,d=([0-9.eE+-]+)/.exec(String(user ?? ''));
@@ -133,8 +135,9 @@ export class StratumServer {
         this.sid = (this.sid + 1) >>> 0;
         c.agent = String(params[0] ?? '').slice(0, 100); c.subscribed = true;
         this.reply(c, id, this.dialect.subscribe(c, this.sid)); // sets c.en1
-        this.setDifficulty(c);
-        if (this.job) this.notify(c, this.job, true);
+        // some authorize first: then its assignment, or its own d=, is known already and is the first it hears
+        const sent = c.notified; if (c.user != null) { this.onSubscribe?.(c); this.pin(c); }
+        if (c.notified === sent) { this.setDifficulty(c); if (this.job) this.notify(c, this.job, true); }
         this.log(`stratum: ${c.remote} subscribed (${c.agent}) extranonce1 ${c.en1}`);
         return;
       }
@@ -143,7 +146,7 @@ export class StratumServer {
         c.minerDiff = this.minimumOf(params[0], params[1]); const sent = c.notified;
         try { await this.onAuthorize?.(c, c.user, String(params[1] ?? '')); } catch (e) { this.log(`stratum: ${c.remote} authorize ${c.user}: ${e.message}`); return this.refuse(c, id, 24, e.message); }
         this.reply(c, id, true); this.log(`stratum: ${c.remote} authorized ${c.user}${c.identity ? ` as ${c.identity.mode} master ${c.identity.master.slice(0, 12)}…` : ''}`);
-        if (c.minerDiff && !this.assigned?.(c)) { c.fixedDiff = this.clamp(c.minerDiff); this.setDiff(c, c.fixedDiff, 'fixed by the miner'); }
+        this.pin(c);
         if (c.identity && this.job && c.notified === sent) this.renotify(c, true); // its coinbase changed with its identity
         return;
       }

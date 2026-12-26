@@ -165,6 +165,8 @@ export class Coordinator {
     for (let i = this.recentReceipts.length - 1; i >= 0 && this.recentReceipts[i].at >= activeSince; i--) active.add(this.recentReceipts[i].master);
     for (const master of connected) {
       const cur = this.currentAssignment(master); if (!cur) continue;
+      // the minimum comes first, whatever the rate says: what a block takes may have been lower when it was assigned
+      const least = this.bound(master, 0); if (difficultyOf(cur.target) < least * 0.9999) { await this.issueAssignment(master, least, 'below the minimum'); continue; }
       // rate over a recent window (a rig reconnecting to a day-old assignment must be able to climb),
       // ignoring the first seconds after an assignment change (shares mined at the old difficulty are
       // still in flight and would read as a flood at the new one), and only shares that name this assignment

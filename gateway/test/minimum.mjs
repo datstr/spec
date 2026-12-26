@@ -39,6 +39,12 @@ const again = miner(gw.port); again.login(ADDRESS + '.rig2', 'd=0.0001'); await 
 is('a second rig with the same minimum shares the identity and its assignment', [again.diff, withMin(0.0001).length], [0.0004, 1]);
 const stranger = miner(gw.port); stranger.login(ADDRESS + '.x', 'd=0.5'); await until(() => stranger.diff === 0.5); await sleep(300);
 is('a stranger at the address with a huge minimum moves nobody else', [stranger.diff, rig.diff, small.diff], [0.5, 0.0004, 0.00002]);
+const own = miner(gw.port); own.login('myrig', 'd=0.0002'); await until(() => own.diff === 0.0002);
+is('a rig of the gateway\'s own, with no address, states its minimum too', [own.diff, withMin(0.0002).length], [0.0002, 1]);
+const early = miner(gw.port); early.say({ id: 2, method: 'mining.authorize', params: [ADDRESS + '.early', 'd=0.0002'] }); await sleep(200); early.say({ id: 1, method: 'mining.subscribe', params: ['test'] }); await until(() => early.jobs.length); await sleep(100);
+is('authorize before subscribe: the assignment is the first it hears', [early.diff, early.jobs.length], [0.0002, 1]);
+const before = masters.size; for (let i = 0; i < 200; i++) small.say({ id: 1000 + i, method: 'mining.authorize', params: [ADDRESS + '.small', `d=${0.001 + i * 0.00001}`] }); await until(() => small.replies.has(1199)); await sleep(200);
+is('two hundred different minimums make three identities', masters.size - before, 3);
 for (const [i, d] of ['d=0', 'd=-5', 'd=1e999', 'd=e', 'd=.'].entries()) { const o = miner(gw.port); o.login(`${ADDRESS}.o${i}`, d); await until(() => o.diff === 0.00002, 3000); is(`${d} is no minimum`, o.diff, 0.00002); o.s.destroy(); }
 is('the gateway is still there', gw.exited, false);
 gw.stop(); node.close(); server.close(); server.closeAllConnections(); process.exit(t.bad ? 1 : 0);
