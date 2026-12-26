@@ -64,7 +64,7 @@ const MIN_BITS = args['min-bits'] ? String(args['min-bits']).toLowerCase() : nul
 const log = (...a) => console.log(new Date().toISOString().slice(11, 19), ...a);
 
 const rpc = await makeRpc(args.conf ?? '~/knots-testnet4/bitcoin.conf', NETWORK);
-const { k, pow, hash, script } = await loadEngine({ network: NETWORK, activationHeight: Number(args.activation ?? 0), headline: args.headline ?? '', genesis: args.genesis ?? null, powLimit: args['pow-limit'] ?? null });
+const { k, pow, hash, script } = await loadEngine({ network: NETWORK, activationHeight: Number(args.activation ?? 0), headline: args.headline ?? '' });
 const { hexToBytes, bytesToHex, taggedHash } = hash;
 // the chain's work (template rules, coinbase form, header, stratum dialect, share check) comes from the kernel's network parameters
 const PROFILE = workProfile({ k, hash, pow });
@@ -293,7 +293,16 @@ let prevHdr = null; // the tip the template builds on, for --window
 let awaiting = null; const SPLIT_WAIT = Number(args['split-wait'] ?? 3) * 1000;
 function hold(reason) { if (holding !== reason) { holding = reason; log(`holding: ${reason}`); } stratum.pause(true); }
 
+// the node must be on this gateway's chain: asked once, as soon as the node answers
+let chainChecked = !k.params.genesisHash;
+async function checkChain() {
+  const genesis = await rpc('getblockhash', 0);
+  if (genesis !== k.params.genesisHash) { log(`the node at ${rpc.url} is on another chain than ${NETWORK}: its genesis is ${genesis}, not ${k.params.genesisHash}`); process.exit(1); }
+  chainChecked = true;
+}
+
 async function refresh(force) {
+  if (!chainChecked) try { await checkChain(); } catch (e) { return log(`waiting for the node: ${e.message}`); }
   let t; try { t = await rpc('getblocktemplate', { rules: RULES }); } catch (e) { log(`getblocktemplate: ${e.message}`); return; }
   if (t.height > STOP) return hold(`height ${t.height} is above --stop-height ${STOP}`);
   if (WINDOW != null && MIN_DIFF_WINDOW && t.bits.toLowerCase() === '1d00ffff') {
