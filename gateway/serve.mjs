@@ -279,7 +279,11 @@ const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['ra
   onAuthorize: async (c, user) => { const addr = user.split('.')[0].trim(); let id = addr ? identityForAddress(addr, c.minerDiff) : null;
     // a miner of the gateway's own that states a minimum: an identity for it too, paid where the gateway is
     if (!id && c.minerDiff > FLOOR && pool.url && !DESCRIPTOR) id = identityForAddress(payAddrs[0], c.minerDiff);
-    c.identity = id ?? undefined; applyAssignment(c); },
+    c.identity = id ?? undefined;
+    // a miner the pool meets for the first time gets its assignment milliseconds later: wait for it, or its first
+    // job is replaced the moment it is sent
+    for (const until = Date.now() + 1000; pool.connected && !assignments.has(masterOf(c)) && Date.now() < until;) await new Promise((r) => setTimeout(r, 10));
+    applyAssignment(c); },
   onStart: (c) => applyAssignment(c), startWait: Number(args['start-wait'] ?? 3) * 1000, repeatJob: args['repeat-job'] === 'off' ? [] : [2000, 6000],
   assigned: (c) => pool.connected && assignments.has(masterOf(c)),
   // the miner page's identity flow (xlogin): which worker this gateway derives for a master, then the signed descriptor and delegation
