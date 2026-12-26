@@ -11,6 +11,9 @@ import { siaDialect } from './lib/dialect-sia.mjs';
 // `d=<n>` in the password or after a comma in the username, or ask with
 // mining.suggest_difficulty. The difficulty a share is judged at is the one its job was sent
 // at: a change re-sends the current job under a new id, so ids pin difficulties.
+// three significant digits, rounded down: a hair above the assignment, or above what a block takes, is work lost
+const floor3 = (d) => { const r = Number(d.toPrecision(3)); return r > d * (1 + 1e-9) ? Number((r - 10 ** (Math.floor(Math.log10(d)) - 2)).toPrecision(3)) : r; };
+
 export class StratumServer {
   constructor({ onShare, onAuthorize = null, onMethod = null, difficulty = 1, vardiff = null, log = console.log, maxClients = 1024, maxLineBytes = 16384, maxPerAddress = 64, idleSeconds = 1800, rawLog = false, dialect = siaDialect }) {
     this.dialect = dialect;
@@ -51,7 +54,7 @@ export class StratumServer {
     const addr = sock.remoteAddress ?? '';
     const same = [...this.clients].filter((x) => x.sock.remoteAddress === addr).length;
     if (this.clients.size >= this.maxClients || same >= this.maxPerAddress) { this.refused++; this.log(`stratum: ${addr} refused: ${this.clients.size >= this.maxClients ? 'max clients' : 'max per address'}`); return sock.destroy(); }
-    const c = { sock, buf: '', subscribed: false, user: null, en1: null, remote: `${sock.remoteAddress}:${sock.remotePort}`, diff: this.difficulty, fixedDiff: null, jobDiff: new Map(), since: Date.now(), sharesSince: 0, lastRetarget: Date.now() };
+    const c = { sock, buf: '', subscribed: false, user: null, en1: null, remote: `${sock.remoteAddress}:${sock.remotePort}`, diff: this.difficulty, fixedDiff: null, jobDiff: new Map(), jobWork: new Map(), work: null, since: Date.now(), sharesSince: 0, lastRetarget: Date.now() };
     this.clients.add(c);
     sock.setNoDelay?.(true); sock.setKeepAlive?.(true, 30000); // a dead peer behind a proxy must not look alive forever; a socket wrapped over WebSocket may lack these
     c.lastSeen = Date.now();
@@ -75,8 +78,8 @@ export class StratumServer {
   // A job may differ per client (its coinbase commits to the client's identity): job.variant(c) says how.
   notify(c, job, clean) {
     if (this.heldCpu(c)) { c.held = true; return; }
-    c.held = false; c.jobDiff.set(job.id, c.diff); if (c.jobDiff.size > 128) c.jobDiff.delete(c.jobDiff.keys().next().value); // must outlast the retained jobs, or an old job's share is judged at the wrong difficulty
-    const v = job.variant ? job.variant(c) : job;
+    c.held = false; c.jobDiff.set(job.id, c.diff); if (c.jobDiff.size > 128) { const old = c.jobDiff.keys().next().value; c.jobDiff.delete(old); c.jobWork.delete(old); } // must outlast the retained jobs, or an old job's share is judged at the wrong difficulty
+    const v = job.variant ? job.variant(c) : job; c.work = v.key ?? null; c.jobWork.set(job.id, c.work);
     this.send(c, { id: null, method: 'mining.notify', params: this.dialect.notify(job, v, clean) });
   }
   // The current job again for one client, under a new id: after its identity changed, its coinbase did too.
@@ -86,7 +89,7 @@ export class StratumServer {
   clamp(d) { const v = this.vardiff ?? { min: 1e-6, max: 1e9 }; return Math.max(v.min, Math.min(this.job?.netDiff ?? Infinity, v.max, Number(d) || this.difficulty)); } // the floor wins over the network cap: on regtest a block takes next to nothing
   // A new difficulty takes effect through a re-sent job under a fresh id, so shares for the old id are still judged at the old difficulty.
   setDiff(c, d, why) {
-    d = Number(d.toPrecision(3)); if (d === c.diff) return;
+    d = floor3(d); if (d === c.diff) return;
     const from = c.diff; c.diff = d; this.setDifficulty(c);
     // clean: the miner must abandon work on jobs issued at the old target, or it keeps mining them
     // and every such share is judged at the old difficulty. cloneJob leads it to new work, so it is not deduped.
@@ -159,7 +162,7 @@ export class StratumServer {
         const { fields } = parsed;
         const diff = c.jobDiff.get(jobId) ?? c.diff, target = this.targetFor(diff);
         try {
-          const r = await this.onShare({ job, fields, user: c.user || user, client: c, diff, target });
+          const r = await this.onShare({ job, work: c.jobWork.get(jobId), fields, user: c.user || user, client: c, diff, target });
           if (r.ok) {
             this.reply(c, id, true); c.sharesSince++; this.floodGuard(c); this.retarget(c);
             // a miner that mines one share per job and then waits (ratum's sia-test-miner) gets the same job again under a new id

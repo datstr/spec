@@ -114,16 +114,11 @@ async function replay(base, height) {
   let delegations = new Map(); try { delegations = new Map(lines(await get('delegations.jsonl')).map((d) => [d.worker, d])); } catch {}
   const delegationOk = (d) => nostr.verifyNostrEvent(d.delegation) && d.delegation.pubkey === d.master && JSON.parse(d.delegation.content).worker === d.worker && consentOk(d.delegation);
   // SPEC 8.4: weights come from assignments the coordinator issued before the work
-  const assignments = new Map(), byMaster = new Map();
-  try { for (const a of lines(await get('assignments.jsonl'))) { assignments.set(a.id, a); const l = byMaster.get(a.master) ?? []; l.push(a); byMaster.set(a.master, l); } } catch {}
-  for (const l of byMaster.values()) l.sort((a, b) => a.from - b.from || a.at - b.at);
-  const grace = params.assignmentGrace ?? 120;
+  const assignments = new Map();
+  try { for (const a of lines(await get('assignments.jsonl'))) assignments.set(a.id, a); } catch {}
   const assignmentOk = (ev, c, s) => {
     const a = assignments.get(c.assignment ?? ''); if (!a || a.master !== s.master || a.from > s.height) return false;
-    const all = (byMaster.get(s.master) ?? []).filter((x) => x.from <= s.height), t = ev.created_at; // 8.4, as of the share's signing time
-    const before = all.filter((x) => x.at <= t), latest = before.at(-1), prev = before.at(-2), next = all.find((x) => x.at > t && x.at <= t + grace);
-    const valid = a === latest || (!!latest && a === prev && t <= latest.at + grace) || (!!next && a === next);
-    return valid && (c.target ?? '').toLowerCase() === a.target && Math.abs(S.difficultyOf(a.target) - s.weight) < 1e-9;
+    return (c.target ?? '').toLowerCase() === a.target && Math.abs(S.difficultyOf(a.target) - s.weight) < 1e-9;
   };
   if (delegations.size) { let ok = 0; for (const d of delegations.values()) if (delegationOk(d)) ok++; check('delegations signed by the masters they name, with the workers\' consent', ok === delegations.size, `${ok} of ${delegations.size} workers`); }
   const signerOk = (ev, s) => ev.pubkey === s.master || (delegations.get(ev.pubkey)?.master === s.master && delegationOk(delegations.get(ev.pubkey)));
@@ -141,7 +136,9 @@ async function replay(base, height) {
   document.querySelector('#split tbody').innerHTML = (outputs.length ? outputs : [['', 0]]).map(([s, v], i) => { const sv = snap.outputs[i]; const ok = sv && sv[0] === s && sv[1] === v; return `<tr><td class="num">${btc(v)}</td><td class="num">${sv ? btc(sv[1]) : '-'}</td><td class="num bar"><span style="width:${total ? Math.min(v / total * 100, 100) : 0}%"></span><em>${pct(v, total)}</em></td><td class="mono">${esc(s)}</td><td class="v">${mark(ok)}</td></tr>`; }).join('') || '<tr><td colspan="5" class="motd">empty window: the block pays its finder</td></tr>';
   // every share in the window, SPEC 8.1 minus the chain-context step
   const splitsSeen = new Map(); let allGood = true;
-  const commitmentFor = (pubkey) => '6a20' + hash.bytesToHex(hash.taggedHash('datstr/share', hash.hexToBytes(pubkey + '00'.repeat(32))));
+  // the worker, the DAG parents and the assignment (6.1); shares from before the assignment was bound carry only the first two, shown as not checked
+  const commitmentFor = (...parts) => '6a20' + hash.bytesToHex(hash.taggedHash('datstr/share', hash.hexToBytes(parts.join('')))), ZERO = '00'.repeat(32);
+  let bound = 0, unbound = 0; // none from before may follow one that is bound
   for (const s of win.shares) {
     const res = { sig: null, header: null, merkle: null, commit: null, split: null, pow: null, assign: null };
     let ev, c;
@@ -151,7 +148,7 @@ async function replay(base, height) {
       try { header = k.codec.decode('BlockHeader', c.header); res.header = header.height === c.height && c.height === s.height; } catch { res.header = false; }
       try { coinbase = k.codec.decode('Transaction', c.coinbase); res.merkle = header && rootFrom(k.codec.txid(coinbase), c.branches ?? [], hash) === header.merkleRoot && k.blocks.bip34Height(coinbase) === c.height; } catch { res.merkle = false; }
       if (coinbase) {
-        const last = coinbase.outputs.at(-1); res.commit = last.value === 0 && last.scriptPubKey === commitmentFor(ev.pubkey);
+        const last = coinbase.outputs.at(-1); res.commit = last.value !== 0 ? false : last.scriptPubKey === commitmentFor(ev.pubkey, ZERO, /^[0-9a-f]{64}$/.test(c.assignment ?? '') ? c.assignment : ZERO) ? (bound++, true) : !bound && last.scriptPubKey === commitmentFor(ev.pubkey, ZERO) ? (unbound++, null) : false;
         const hasW = coinbase.outputs.length >= 2 && coinbase.outputs.at(-2).scriptPubKey.startsWith('6a24aa21a9ed');
         const pays = coinbase.outputs.slice(0, coinbase.outputs.length - 1 - (hasW ? 1 : 0));
         if (c.split === 'solo') res.split = pays.length === 1 && pays[0].scriptPubKey === masters.get(s.master)?.payout;
@@ -168,7 +165,7 @@ async function replay(base, height) {
     rows.push(`<tr><td class="num">${s.seq}</td><td class="mono"><a href="${base}/shares/${s.id}.json" target="_blank" rel="noopener">${s.id.slice(0, 12)}…</a></td><td class="mono" title="${esc(s.master)}">${s.master.slice(0, 12)}…</td><td class="num">${s.height}</td><td class="num">${num(s.weight, 4)}</td><td class="v">${mark(res.sig)}</td><td class="v">${mark(res.header)}</td><td class="v">${mark(res.merkle)}</td><td class="v">${mark(res.commit)}</td><td class="v">${mark(res.split)}</td><td class="v">${mark(res.pow)}</td><td class="v">${mark(res.assign)}</td></tr>`);
     document.querySelector('#shares tbody').innerHTML = rows.join('');
   }
-  check('every share in the window verifies (signature, header, merkle, commitment, split, proof of work)', allGood, `${win.shares.length} shares`);
+  check('every share in the window verifies (signature, header, merkle, commitment, split, proof of work)', allGood, `${win.shares.length} shares${unbound ? `, ${unbound} of them from before the assignment was bound into the work` : ''}`);
   const block = stats.blocks?.find((b) => b.height === height);
   if (block) check(`block ${height} recorded`, !!block.onChain, `${block.hash.slice(0, 20)}… · relay ${block.relay} · ${block.split === 'solo' ? 'solo' : 'split ' + block.split.slice(0, 12) + '…'} · coinbase ${block.coinbase.slice(0, 12)}…`);
   else check(`block ${height}`, null, 'no block record at this height');
