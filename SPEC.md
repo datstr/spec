@@ -114,6 +114,7 @@ worker cannot change where its master is paid.
 |---|---|---|---|---|---|
 | `btc:mainnet` | btc | `btc` | 80 bytes | SHA256d | base schema |
 | `btc:testnet4` | tbtc4 | `tbtc4` | 80 bytes | SHA256d | base schema |
+| `btc:testnet5` | tbtc5 | `tbtc5` | 80 bytes | SHA256d | base schema, with a `testnet5` network entry (BIP 95: the raised difficulty floor, BIP 54 from block 1) until the kernel ships one |
 | `btc:mainnet-blake2b` | xbt | `btcb2` | 164 bytes | tagged SHA-256 tree, BLAKE2b-256, XOR mask | `knots-blake2b` overlay |
 | `btc:testnet4-blake2b` | txbt4 | `tbtc4b2` | 164 bytes | as above | `knots-blake2b` overlay |
 

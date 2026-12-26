@@ -1,12 +1,10 @@
-// Stratum v1 server, Siacoin dialect, for BLAKE2b (v2 header) hardware and ratum's sia-test-miner.
-//
-// What the miner sees (SPEC.md section 7): an 8-byte extranonce1 and extranonce2_size 8, which
-// together fill the header's 16-byte extranonce; a notify with a 35-byte coinb1 (three zero
-// bytes and H2), an empty coinb2, no branches, the hidden prevblock and an 8-byte ntime field;
-// a submit with extranonce2, the ntime field and an 8-byte nonce field. The two 8-byte fields
-// are pairs of little-endian u32: nonce = (nonce, nonce2), ntime = (timeOffset, nonce3).
+// Stratum v1 server. What the miner is told and what it sends back is the dialect's business
+// (lib/dialect-*.mjs, chosen by the chain's work profile in lib/work.mjs): the Sia dialect for
+// BLAKE2b v2-header hardware and ratum's sia-test-miner, the ordinary btc dialect for SHA256d
+// ASICs. Connections, difficulty, vardiff and the job book are the same for both.
 import net from 'node:net';
 import { targetForDifficulty } from './lib/target.mjs';
+import { siaDialect } from './lib/dialect-sia.mjs';
 
 // Difficulty per connection: every miner starts at `difficulty`, then vardiff moves it so a
 // share arrives about every `targetSeconds`, within [min, max]. A miner can pin its own with
@@ -14,7 +12,8 @@ import { targetForDifficulty } from './lib/target.mjs';
 // mining.suggest_difficulty. The difficulty a share is judged at is the one its job was sent
 // at: a change re-sends the current job under a new id, so ids pin difficulties.
 export class StratumServer {
-  constructor({ onShare, onAuthorize = null, onMethod = null, difficulty = 1, vardiff = null, log = console.log, maxClients = 1024, maxLineBytes = 16384, maxPerAddress = 64, idleSeconds = 1800, rawLog = false }) {
+  constructor({ onShare, onAuthorize = null, onMethod = null, difficulty = 1, vardiff = null, log = console.log, maxClients = 1024, maxLineBytes = 16384, maxPerAddress = 64, idleSeconds = 1800, rawLog = false, dialect = siaDialect }) {
+    this.dialect = dialect;
     this.onShare = onShare; this.onAuthorize = onAuthorize; this.onMethod = onMethod; this.difficulty = difficulty; this.log = log;
     this.maxClients = maxClients; this.maxLineBytes = maxLineBytes; this.maxPerAddress = maxPerAddress; this.refused = 0;
     // a rig spreads its hash over several sockets, so any one of them can be legitimately quiet for
@@ -28,15 +27,14 @@ export class StratumServer {
     this.idleTimer = setInterval(() => { const now = Date.now(), ms = (this.idleSeconds ?? 1800) * 1000;
       for (const c of this.clients) if (c.subscribed && now - (c.lastSeen ?? now) > ms) { this.log(`stratum: ${c.remote} dropped: silent for ${Math.round((now - c.lastSeen) / 1000)} s`); try { c.sock.destroy(); } catch {} } }, 15000);
   }
-  oneSharePerJob(c) { return /^sia-test-miner/.test(c.agent ?? ''); }
+  oneSharePerJob(c) { return this.dialect.oneSharePerJob(c.agent); }
   // A CPU miner cannot solve a real-difficulty block and, mining one share per job, sits idle
   // with no job in hand. While holdCpu is set (the chain is outside its minimum-difficulty
   // window) such clients get no job at all and go quiet; an ASIC, which can solve the real
   // block and which a marketplace counts as offline if starved, is never held.
   heldCpu(c) { return this.holdCpu && this.oneSharePerJob(c); }
-  // The same job under a new id, with the header's spare nonce3 (the high half of the ntime field)
-  // set to the clone number, so a miner that restarts its search from zero finds a new nonce.
-  cloneJob(job) { const n = ++this.clone; const c = { ...job, id: `${job.id}${(n & 0xffff).toString(16).padStart(4, '0')}`, ntimeField: '00000000' + [n & 255, (n >>> 8) & 255, (n >>> 16) & 255, (n >>> 24) & 255].map((b) => b.toString(16).padStart(2, '0')).join('') }; this.jobs.set(c.id, c); return c; }
+  // The same job under a new id that leads the miner to new work (the dialect says how).
+  cloneJob(job) { const n = ++this.clone; const c = this.dialect.clone(job, n); this.jobs.set(c.id, c); return c; }
   targetFor(d) { this.targets ??= new Map(); if (!this.targets.has(d)) { if (this.targets.size > 64) this.targets.clear(); this.targets.set(d, targetForDifficulty(d)); } return this.targets.get(d); }
   listen(port, host = '0.0.0.0') { return new Promise((res) => this.server.listen(port, host, () => res(this.server.address().port))); }
   close() { clearInterval(this.timer); for (const c of this.clients) c.sock.destroy(); this.server.close(); }
@@ -62,6 +60,9 @@ export class StratumServer {
       c.buf += d;
       // split into lines first: an ASIC's burst of submits can be many lines in one read; only an unterminated line has a size cap
       let i; while ((i = c.buf.indexOf('\n')) >= 0) { const line = c.buf.slice(0, i); c.buf = c.buf.slice(i + 1); if (this.rawLog) this.log(`RAW IN  ${c.remote}: ${line.slice(0, 300)}`); if (line.length > this.maxLineBytes) { this.log(`stratum: ${c.remote} dropped: line over ${this.maxLineBytes} bytes`); return sock.destroy(); } if (line.trim()) this.handle(c, line); }
+      // some firmware (Ibelink S3 cgminer 6.0.40 via MRR's proxy, 2026-10-20) sends a message with no newline and
+      // waits ~16 s for the reply: if what remains is one complete JSON object, take it as a line
+      const rest = c.buf.trim(); if (rest.startsWith('{') && rest.endsWith('}')) { try { JSON.parse(rest); c.buf = ''; if (this.rawLog) this.log(`RAW IN  ${c.remote} (no newline): ${rest.slice(0, 300)}`); this.handle(c, rest); } catch {} }
       if (c.buf.length > this.maxLineBytes) { this.log(`stratum: ${c.remote} dropped: line over ${this.maxLineBytes} bytes`); return sock.destroy(); }
     });
     sock.on('error', () => {}); sock.on('close', () => { this.clients.delete(c); this.log(`stratum: ${c.remote} closed`); });
@@ -76,7 +77,7 @@ export class StratumServer {
     if (this.heldCpu(c)) { c.held = true; return; }
     c.held = false; c.jobDiff.set(job.id, c.diff); if (c.jobDiff.size > 128) c.jobDiff.delete(c.jobDiff.keys().next().value); // must outlast the retained jobs, or an old job's share is judged at the wrong difficulty
     const v = job.variant ? job.variant(c) : job;
-    this.send(c, { id: null, method: 'mining.notify', params: [job.id, v.prevHidden, v.coinb1, '', [], '', v.bits, job.ntimeField ?? v.ntimeField, !!clean] });
+    this.send(c, { id: null, method: 'mining.notify', params: this.dialect.notify(job, v, clean) });
   }
   // The current job again for one client, under a new id: after its identity changed, its coinbase did too.
   renotify(c, clean = true) { if (this.job && c.subscribed) this.notify(c, this.cloneJob(this.job), clean); }
@@ -88,7 +89,7 @@ export class StratumServer {
     d = Number(d.toPrecision(3)); if (d === c.diff) return;
     const from = c.diff; c.diff = d; this.setDifficulty(c);
     // clean: the miner must abandon work on jobs issued at the old target, or it keeps mining them
-    // and every such share is judged at the old difficulty. cloneJob bumps ntime so it is not deduped.
+    // and every such share is judged at the old difficulty. cloneJob leads it to new work, so it is not deduped.
     if (this.job && c.subscribed) this.notify(c, this.cloneJob(this.job), true);
     this.log(`stratum: ${c.remote} difficulty ${from} → ${d} (${why})`);
     c.sharesSince = 0; c.lastRetarget = Date.now();
@@ -118,15 +119,19 @@ export class StratumServer {
     return m ? this.clamp(Number(m[1])) : null;
   }
 
+  // whatever a miner sends, the answer is at worst a refusal: nothing it says may stop the gateway
   async handle(c, line) {
     let m; try { m = JSON.parse(line); } catch { return this.refuse(c, null, 20, 'bad json'); }
-    const { id, method, params = [] } = m;
+    if (m === null || typeof m !== 'object') return this.refuse(c, null, 20, 'not a request');
+    try { await this.request(c, m.id ?? null, m.method, Array.isArray(m.params) ? m.params : []); }
+    catch (e) { this.log(`stratum: ${c.remote} ${String(line).slice(0, 100)}: ${e.message}`); this.refuse(c, m.id ?? null, 20, 'bad request'); }
+  }
+  async request(c, id, method, params) {
     switch (method) {
       case 'mining.subscribe': {
         this.sid = (this.sid + 1) >>> 0;
-        c.en1 = '00000000' + this.sid.toString(16).padStart(8, '0'); // 4 zero bytes then the session id, as ratum lays it out
-        c.agent = params[0] ?? ''; c.subscribed = true;
-        this.reply(c, id, [[['mining.notify', c.en1 + '1'], ['mining.set_difficulty', c.en1 + '2']], c.en1, 8]);
+        c.agent = String(params[0] ?? '').slice(0, 100); c.subscribed = true;
+        this.reply(c, id, this.dialect.subscribe(c, this.sid)); // sets c.en1
         this.setDifficulty(c);
         if (this.job) this.notify(c, this.job, true);
         this.log(`stratum: ${c.remote} subscribed (${c.agent}) extranonce1 ${c.en1}`);
@@ -141,17 +146,17 @@ export class StratumServer {
         return;
       }
       case 'mining.suggest_difficulty': { const d = this.clamp(Number(params[0])); if (d > 0) { c.fixedDiff = d; this.setDiff(c, d, 'suggested by the miner'); } return this.reply(c, id, true); }
-      case 'mining.configure': return this.reply(c, id, {});
+      case 'mining.configure': return this.reply(c, id, this.dialect.configure(c, params));
       case 'mining.extranonce.subscribe': return this.reply(c, id, true);
       case 'mining.submit': {
-        const [user, jobId, en2, ntime, nonce] = params.map((p) => String(p ?? ''));
+        const [user, jobId] = params.map((p) => String(p ?? ''));
         const job = this.jobs.get(jobId);
         if (!job) { c.notFound = (c.notFound ?? 0) + 1; this.stale = (this.stale ?? 0) + 1;
           if (c.notFound <= 3 || c.notFound % 100 === 0) this.log(`stratum: ${c.remote} job ${jobId} not found (${c.notFound} for this client; a marketplace counts these as rejects)`);
           return this.refuse(c, id, 21, 'job not found'); }
-        if (!/^[0-9a-f]{16}$/i.test(en2) || !/^[0-9a-f]{16}$/i.test(ntime) || !/^[0-9a-f]{16}$/i.test(nonce)) return this.refuse(c, id, 20, 'bad field size');
-        const le = (h, at) => parseInt(h.slice(at, at + 8).match(/../g).reverse().join(''), 16);
-        const fields = { extranonce: (c.en1 + en2).toLowerCase(), nonce: le(nonce, 0), nonce2: le(nonce, 8), timeOffset: le(ntime, 0), nonce3: le(ntime, 8) };
+        const parsed = this.dialect.submit(c, params);
+        if (parsed.error) return this.refuse(c, id, ...parsed.error);
+        const { fields } = parsed;
         const diff = c.jobDiff.get(jobId) ?? c.diff, target = this.targetFor(diff);
         try {
           const r = await this.onShare({ job, fields, user: c.user || user, client: c, diff, target });
