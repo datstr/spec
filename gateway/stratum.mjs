@@ -164,14 +164,14 @@ export class StratumServer {
         this.reply(c, id, this.dialect.subscribe(c, this.sidFor(c, params[1]))); c.subscribed = true; // sets c.en1
         clearTimeout(c.startTimer);
         if (c.started) { this.setDifficulty(c); this.renotify(c, true); } // again on the same connection: it waits for work
-        else if (c.user != null) this.start(c); else c.startTimer = setTimeout(() => this.safely(c, () => this.start(c)), this.startWait);
+        else if (c.user != null && !c.authorizing) this.start(c); else c.startTimer = setTimeout(() => this.safely(c, () => this.start(c)), this.startWait);
         this.log(`stratum: ${c.remote} subscribed (${c.agent}) extranonce1 ${c.en1}`);
         return;
       }
       case 'mining.authorize': {
         c.user = String(params[0] ?? '').replace(/,d=[^,]*/, '');
         c.minerDiff = this.minimumOf(params[0], params[1]); const sent = c.notified;
-        try { await this.onAuthorize?.(c, c.user, String(params[1] ?? '')); } catch (e) { this.log(`stratum: ${c.remote} authorize ${c.user}: ${e.message}`); return this.refuse(c, id, 24, e.message); }
+        c.authorizing = true; try { await this.onAuthorize?.(c, c.user, String(params[1] ?? '')); c.authorizing = false; } catch (e) { c.authorizing = false; this.log(`stratum: ${c.remote} authorize ${c.user}: ${e.message}`); return this.refuse(c, id, 24, e.message); }
         this.reply(c, id, true); this.log(`stratum: ${c.remote} authorized ${c.user}${c.identity ? ` as ${c.identity.mode} master ${c.identity.master.slice(0, 12)}…` : ''}`);
         if (!c.started) { if (c.subscribed) this.start(c); }
         else { this.pin(c); if (c.identity && this.job && c.notified === sent) this.renotify(c, true); } // its coinbase changed with its identity

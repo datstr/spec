@@ -17,6 +17,7 @@ attachWsServer(server, (client) => { say = (o) => client.send(new TextEncoder().
     if (m.type === 'share') return shares.push(m.event);
     if (!m.descriptor) return; const d = m.descriptor, c = content(d); masters.set(d.pubkey, { min: c.minDifficulty ?? null, payout: c.payout[NET], signed: verifyEvent(d) });
     if (m.type === 'hello') { say({ type: 'welcome', pool: signEvent(KEY, { kind: 33400, tags: [], content: { chain: NET } }), split: null }); say({ type: 'split', event: signEvent(KEY, { kind: 23403, tags: [['chain', NET], ['h', '101']], content: { chain: NET, height: 101, outputs: [], window: {}, owed: [] } }) }); }
+    if (c.minDifficulty === 0.005) return; // this one is never answered
     assign(d.pubkey, Math.max(c.minDifficulty ?? 0, 0.00002)); }); client.onClose(() => {}); });
 
 const node = await standInNode({ bits: '1d00ffff', target: '00000000ffff' + '00'.repeat(26) });
@@ -27,6 +28,7 @@ const small = miner(gw.port); small.login(ADDRESS + '.small'); await until(() =>
 const rig = miner(gw.port); rig.login(ADDRESS + '.rig', 'd=0.0001'); await until(() => withMin(0.0001).length); await sleep(300);
 is('the minimum is in a descriptor signed before any work', [withMin(0.0001).length, withMin(0.0001)[0]?.[1].signed, shares.length], [1, true, 0]);
 is('the rig mines at it, the small miner at the same address as before', [rig.diff, small.diff], [0.0001, 0.00002]);
+is('each has been sent one job: the pool\'s assignment was waited for', [rig.jobs.length, small.jobs.length], [1, 1]);
 is('the gateway\'s own floor is stated too', [...masters.values()].map((m) => m.min).sort(), [0.00001, 0.00001, 0.0001]);
 is('both are paid at that address', new Set([...masters.values()].map((m) => m.payout)).size, 1);
 
@@ -55,5 +57,6 @@ is('also without a minimum: it hears its difficulty before its job', [plain.diff
 const before = masters.size; for (let i = 0; i < 200; i++) small.say({ id: 1000 + i, method: 'mining.authorize', params: [ADDRESS + '.small', `d=${0.001 + i * 0.00001}`] }); await until(() => small.replies.has(1199)); await sleep(200);
 is('two hundred different minimums make three identities', masters.size - before, 3);
 for (const [i, d] of ['d=0', 'd=-5', 'd=1e999', 'd=e', 'd=.'].entries()) { const o = miner(gw.port); o.login(`${ADDRESS}.o${i}`, d); await until(() => o.diff === 0.00002, 3000); is(`${d} is no minimum`, o.diff, 0.00002); o.s.destroy(); }
+const unheard = miner(gw.port), at = Date.now(); unheard.login(ADDRESS, 'd=0.005'); await until(() => unheard.jobs.length); is('a pool that does not answer delays work by a second, no more', [unheard.diff, Date.now() - at > 800, Date.now() - at < 2500], [0.005, true, true]);
 is('the gateway is still there', gw.exited, false);
 gw.stop(); node.close(); server.close(); server.closeAllConnections(); process.exit(t.bad ? 1 : 0);
