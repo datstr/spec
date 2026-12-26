@@ -153,9 +153,10 @@ function identityForDelegation(desc, deleg) {
 const ackedSeqs = [];
 const sentBy = new Map(); // share event id -> master it was forwarded for, until its ack arrives
 let mastersKnown = { at: 0, scripts: new Set() };
-async function knownScripts() {
-  if (Date.now() - mastersKnown.at < 60000) return mastersKnown.scripts;
-  try { const t = await (await fetch(pool.url.replace(/^ws/, 'http').replace(/\/ws$/, '/masters.jsonl'))).text(); mastersKnown = { at: Date.now(), scripts: new Set(t.split('\n').filter(Boolean).map((l) => JSON.parse(l).payout)) }; } catch {}
+async function knownScripts(now = false) {
+  if (!now && Date.now() - mastersKnown.at < 60000) return mastersKnown.scripts;
+  // a list that does not come, or comes as an error, leaves the one we have: an empty one would let every script pass
+  try { const r = await fetch(pool.url.replace(/^ws/, 'http').replace(/\/ws$/, '/masters.jsonl'), { signal: AbortSignal.timeout(5000) }); if (!r.ok) throw new Error(`HTTP ${r.status}`); const t = await r.text(); mastersKnown = { at: Date.now(), scripts: new Set(t.split('\n').filter(Boolean).map((l) => JSON.parse(l).payout)) }; } catch {}
   return mastersKnown.scripts;
 }
 function poolConnect() {
@@ -194,8 +195,10 @@ async function onSplit(ev) {
   if (outs.some((o) => !/^([0-9a-f]{2}){2,100}$/.test(o?.[0]))) { pool.splits.delete(c.height); return log(`pool: split for h${c.height} REFUSED: it pays something that is not a script; solo for this height`); }
   if (outs.length && mine && !paysMe) { pool.splits.delete(c.height); return log(`pool: split for h${c.height} REFUSED: my shares are in its window but it pays my master nothing; solo for this height`); }
   if (outs.length) {
-    const known = await knownScripts();
-    const strangers = outs.filter(([spk]) => !known.has(spk) && spk !== MASTER_PAYOUT);
+    let known = await knownScripts();
+    const unknown = () => outs.filter(([spk]) => !known.has(spk) && spk !== MASTER_PAYOUT);
+    // a miner that joined since the last look is no stranger: look again before refusing
+    let strangers = unknown(); if (known.size && strangers.length) { known = await knownScripts(true); strangers = unknown(); }
     if (known.size && strangers.length) { pool.splits.delete(c.height); return log(`pool: split for h${c.height} REFUSED: pays ${strangers.length} script(s) no master registered (${strangers[0][0].slice(0, 20)}…); solo for this height`); }
   }
   pool.splits.set(c.height, { id: ev.id, outputs: c.outputs, event: ev });
