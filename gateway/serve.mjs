@@ -102,7 +102,7 @@ const masterOf = (c) => c.identity?.master ?? MASTER;
 // a pooled connection mines at its master's assignment: the coordinator's vardiff is the vardiff, and a brief
 // flood at a low assignment is the signal it needs to jump; the gateway's flood guard only keeps the process alive
 // what a client's work commits to: its identity's worker and the assignment it is weighed by
-const workKey = (id, a) => `${id.pubkey}:${a?.id ?? 'none'}`;
+const workKey = (id, a) => `${id.pubkey}:${id.payout}:${a?.id ?? 'none'}`;
 function applyAssignment(c) { const a = assignments.get(masterOf(c)); if (!a || !c.subscribed) return; const d = Math.max(stratum.vardiff?.min ?? 0, Math.min(a.diff, current?.netDiff ?? Infinity)); c.floorDiff = null; c.fixedDiff = d; stratum.setDiff(c, d, 'pool assignment');
   // the same difficulty under another assignment is other work all the same
   if (current && current.splitId !== 'solo' && a.from <= current.height && c.work !== workKey(c.identity ?? gatewayIdentity, a)) stratum.renotify(c, true); }

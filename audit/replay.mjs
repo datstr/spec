@@ -8,6 +8,7 @@
 //   node audit/replay.mjs --url http://127.0.0.1:3400 --height <h>
 import { readFile } from 'node:fs/promises';
 import { computeSplit, windowOf, difficultyOf } from '../gateway/lib/split.mjs';
+import { shareCommitment } from '../gateway/lib/block.mjs';
 import { verifyEvent, verifyConsent, content as contentOf } from '../gateway/lib/nostr.mjs';
 
 const args = Object.fromEntries(process.argv.slice(2).map((a, i, all) => a.startsWith('--') ? [a.slice(2), all[i + 1] === undefined || all[i + 1].startsWith('--') ? true : all[i + 1]] : []).filter(Boolean));
@@ -32,12 +33,20 @@ const win = windowOf(upTo, snap.need, { maxAge: snap.maxAge ?? 0, now: snap.at ?
 const r = computeSplit(win.shares, snap.tipValue, params, snap.owedBefore ?? {});
 const outputs = r.outputs.map((o) => [o.script ?? masters.get(o.master)?.payout, o.value]).filter(([s]) => s);
 const same = JSON.stringify(outputs) === JSON.stringify(snap.outputs) && win.weight === snap.window.weight && JSON.stringify(win.shares.map((s) => s.id)) === JSON.stringify(snap.window.shares);
+// SPEC 6.1: the coinbase's last output names the worker and the assignment. Ledgers from before the assignment was
+// bound start with shares that name the worker alone; they are counted, and none may follow one that is bound.
+const { hash } = await import('../gateway/lib/engine.mjs').then(async ({ SCHEMA }) => ({ hash: await import(`${SCHEMA}/codec/hash.js`) }));
+const ZERO = '00'.repeat(32), lastOutput = (coinbase, data) => { const out = '0'.repeat(16) + '226a20' + data, i = coinbase.lastIndexOf(out); return i > 0 && /^(0120(00){32})?[0-9a-f]{8}$/.test(coinbase.slice(i + out.length)); };
+const older = (worker) => hash.bytesToHex(hash.taggedHash('datstr/share', hash.hexToBytes(worker + ZERO)));
+let bound = 0, unbound = 0, loose = 0;
+const checkBound = (ev, c) => { const cb = String(c.coinbase).toLowerCase(); if (/^[0-9a-f]{64}$/.test(c.assignment ?? '') && lastOutput(cb, shareCommitment(hash, ev.pubkey, c.assignment))) bound++; else if (!bound && lastOutput(cb, older(ev.pubkey))) unbound++; else loose++; };
 let sigs = 0, bad = 0, assigned = 0, unassigned = 0;
-for (const s of win.shares) { try { const ev = JSON.parse(await get(`shares/${s.id}.json`)); const c = contentOf(ev); if (verifyEvent(ev) && signerOk(ev, s) && c?.height === s.height) sigs++; else bad++; if (c && assignmentOk(ev, c, s)) assigned++; else unassigned++; } catch { bad++; unassigned++; } }
+for (const s of win.shares) { try { const ev = JSON.parse(await get(`shares/${s.id}.json`)); const c = contentOf(ev); if (verifyEvent(ev) && signerOk(ev, s) && c?.height === s.height) sigs++; else bad++; if (c) checkBound(ev, c); else loose++; if (c && assignmentOk(ev, c, s)) assigned++; else unassigned++; } catch { bad++; unassigned++; loose++; } }
 console.log(`snapshot h${H} from ${pool.pubkey.slice(0, 16)}…: ${snap.sharesUpTo} shares credited, window ${win.shares.length} shares weight ${win.weight} (need ${snap.need})`);
 console.log(`  replayed outputs: ${outputs.map(([s, v]) => s.slice(0, 12) + '… ' + v).join(', ')}`);
 console.log(`  snapshot outputs: ${snap.outputs.map(([s, v]) => s.slice(0, 12) + '… ' + v).join(', ')}`);
 console.log(`  share signatures: ${sigs} good, ${bad} bad`);
 console.log(`  weights from assignments: ${assigned} good, ${unassigned} bad`);
-console.log(same && bad === 0 && unassigned === 0 ? 'MATCH: the replay reproduces the snapshot byte for byte' : 'DIFFER');
-process.exitCode = same && bad === 0 && unassigned === 0 ? 0 : 1;
+console.log(`  assignments bound into the work: ${bound} yes, ${unbound} from before it was required, ${loose} bad`);
+console.log(same && bad === 0 && unassigned === 0 && loose === 0 ? 'MATCH: the replay reproduces the snapshot byte for byte' : 'DIFFER');
+process.exitCode = same && bad === 0 && unassigned === 0 && loose === 0 ? 0 : 1;
