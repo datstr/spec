@@ -16,8 +16,9 @@ for (let n = 0; n < 9; n++) { // 0 to 8 transactions: every shape of the merkle 
   const t = { height: 10114 + n * 7000, version: 0x20000000, previousblockhash: hex(rnd(32)), curtime: 1798285000 + n, bits: '1a02dc71', coinbasevalue: 5000000000, transactions, default_witness_commitment: '6a24aa21a9ed' + hex(rnd(32)) };
   const b = buildBlock({ k, hash, template: t, payScripts: ['0014' + '11'.repeat(20)], form: P.coinbase(t) });
   const branches = coinbaseBranches([b.cbTxid, ...transactions.map((x) => x.txid)]), v = { block: b, branches, ...P.make(b, t, branches) };
+  const base = { id: 'a', ntime: t.curtime, tag: n + 1 }, job = n % 3 ? P.dialect.clone(base, n) : base;
   const c = {}; const [, en1, en2size] = P.dialect.subscribe(c, 7 + n); if (n % 2) P.dialect.configure(c, [['version-rolling'], { 'version-rolling.mask': '1fffe000' }]);
-  const [, prev, cb1, cb2, branch, version, bits, ntime] = P.dialect.notify({ id: 'a', ntime: t.curtime }, v, true);
+  const [, prev, cb1, cb2, branch, version, bits, ntime] = P.dialect.notify(job, v, true);
   for (let i = 0; i < 20; i++) {
     ran++; const en2 = hex(rnd(en2size)), nonce = hex(rnd(4)), roll = i % 2 ? (rnd(4).readUInt32BE() & 0x1fffe000) >>> 0 : null;
     // the miner
@@ -25,7 +26,7 @@ for (let n = 0; n < 9; n++) { // 0 to 8 transactions: every shape of the merkle 
     const ver = roll == null ? parseInt(version, 16) : ((parseInt(version, 16) & ~0x1fffe000) | roll) >>> 0, vb = Buffer.alloc(4); vb.writeUInt32LE(ver);
     const header = Buffer.concat([vb, Buffer.concat(prev.match(/.{8}/g).map((w) => rev(un(w)))), root, rev(un(ntime)), rev(un(bits)), rev(un(nonce))]);
     // the gateway
-    const r = P.dialect.submit(c, ['user', 'a', en2, ntime, nonce, ...(roll == null ? [] : [roll.toString(16).padStart(8, '0')])]), s = P.solve(v, r.fields);
+    const r = P.dialect.submit(c, ['user', 'a', en2, ntime, nonce, ...(roll == null ? [] : [roll.toString(16).padStart(8, '0')])]), s = P.solve(v, r.fields, job);
     const ok = s.blockHash === hex(rev(dsha(header))) && k.codec.encodeHex('BlockHeader', s.header) === hex(header) && s.cbTxid === hex(rev(dsha(coinbase)))
       && s.coinbase.lockTime === t.height - 1 && s.coinbase.inputs[0].sequence !== 0xffffffff && s.transactions.length === n + 1 && s.header.prevBlockHash === t.previousblockhash;
     if (ok) { same++; if (roll != null) rolled++; }

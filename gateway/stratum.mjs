@@ -89,7 +89,7 @@ export class StratumServer {
     d = Number(d.toPrecision(3)); if (d === c.diff) return;
     const from = c.diff; c.diff = d; this.setDifficulty(c);
     // clean: the miner must abandon work on jobs issued at the old target, or it keeps mining them
-    // and every such share is judged at the old difficulty. cloneJob bumps ntime so it is not deduped.
+    // and every such share is judged at the old difficulty. cloneJob leads it to new work, so it is not deduped.
     if (this.job && c.subscribed) this.notify(c, this.cloneJob(this.job), true);
     this.log(`stratum: ${c.remote} difficulty ${from} → ${d} (${why})`);
     c.sharesSince = 0; c.lastRetarget = Date.now();
@@ -119,13 +119,18 @@ export class StratumServer {
     return m ? this.clamp(Number(m[1])) : null;
   }
 
+  // whatever a miner sends, the answer is at worst a refusal: nothing it says may stop the gateway
   async handle(c, line) {
     let m; try { m = JSON.parse(line); } catch { return this.refuse(c, null, 20, 'bad json'); }
-    const { id, method, params = [] } = m;
+    if (m === null || typeof m !== 'object') return this.refuse(c, null, 20, 'not a request');
+    try { await this.request(c, m.id ?? null, m.method, Array.isArray(m.params) ? m.params : []); }
+    catch (e) { this.log(`stratum: ${c.remote} ${String(line).slice(0, 100)}: ${e.message}`); this.refuse(c, m.id ?? null, 20, 'bad request'); }
+  }
+  async request(c, id, method, params) {
     switch (method) {
       case 'mining.subscribe': {
         this.sid = (this.sid + 1) >>> 0;
-        c.agent = params[0] ?? ''; c.subscribed = true;
+        c.agent = String(params[0] ?? '').slice(0, 100); c.subscribed = true;
         this.reply(c, id, this.dialect.subscribe(c, this.sid)); // sets c.en1
         this.setDifficulty(c);
         if (this.job) this.notify(c, this.job, true);

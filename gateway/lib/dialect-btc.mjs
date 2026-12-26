@@ -1,7 +1,7 @@
 // Stratum v1, the ordinary Bitcoin dialect, for SHA256d ASICs (and anything that speaks to ckpool).
 //
 // What the miner sees: a 4-byte extranonce1 and extranonce2_size 8, which together fill a 12-byte
-// push in the coinbase scriptSig; a notify with coinb1/coinb2 around that push, the coinbase's
+// push in the coinbase scriptSig, after a 4-byte tag that differs in every job sent; a notify with coinb1/coinb2 around that push, the coinbase's
 // merkle branch (internal byte order), the version, bits and ntime as big-endian hex and the
 // previous block hash with its 4-byte words in reverse order, as every SHA256d miner expects;
 // a submit with extranonce2, ntime and nonce (big-endian hex) and, after mining.configure, the
@@ -23,10 +23,10 @@ export const btcDialect = {
     }
     return r;
   },
-  notify: (job, v, clean) => [job.id, v.prevStratum, v.coinb1, v.coinb2, v.branchesLE, hex8(v.version), v.bits, hex8(job.ntime ?? v.ntime), !!clean],
-  // The same job under a new id with ntime moved on a second per clone (at most ten minutes), so a
-  // miner that restarts its search from the same extranonce2 and nonce does not repeat its work.
-  clone: (job, n) => ({ ...job, id: `${job.id}${(n & 0xffff).toString(16).padStart(4, '0')}`, ntime: (job.ntimeBase ?? job.ntime) + (n % 600) }),
+  notify: (job, v, clean) => [job.id, v.prevStratum, v.coinb1.slice(0, v.tagAt) + hex8(job.tag) + v.coinb1.slice(v.tagAt + 8), v.coinb2, v.branchesLE, hex8(v.version), v.bits, hex8(job.ntime ?? v.ntime), !!clean],
+  // The same job under a new id and a tag of its own in the coinbase (a fresh job's tag has the top bit
+  // clear), so a miner that restarts its search from the same extranonce2 and nonce never repeats its work.
+  clone: (job, n) => ({ ...job, id: `${job.id}${(n & 0xffff).toString(16).padStart(4, '0')}`, tag: (0x80000000 | n) >>> 0 }),
   submit(c, params) {
     const [, , en2, ntime, nonce, vbits] = params.map((p) => (p == null ? null : String(p)));
     if (!/^[0-9a-f]{16}$/i.test(en2 ?? '') || !/^[0-9a-f]{8}$/i.test(ntime ?? '') || !/^[0-9a-f]{8}$/i.test(nonce ?? '')) return { error: [20, 'bad field size'] };

@@ -215,7 +215,7 @@ function makeJob(t) {
   const base = build(gatewayIdentity);
   return {
     id: (++jobSeq).toString(16).padStart(8, '0'), height: t.height, prev: t.previousblockhash, template: t, block: base.block,
-    prevHidden: base.prevHidden, coinb1: base.coinb1, bits: t.bits, ntimeField: '00'.repeat(8), ntime: t.curtime, ntimeBase: t.curtime,
+    prevHidden: base.prevHidden, coinb1: base.coinb1, bits: t.bits, ntimeField: '00'.repeat(8), ntime: t.curtime, tag: jobSeq & 0x7fffffff,
     networkTarget: hexToBytes(t.target), netDiff: difficultyOf(t.target), made: Date.now(), splitId: sp ? sp.id : 'solo',
     branches: base.branches, variant: (c) => build(c?.identity ?? gatewayIdentity),
   };
@@ -226,6 +226,30 @@ function makeJob(t) {
 // minimum-difficulty target solves a block per share, and a burst of parallel submitblock calls once
 // overflowed the node's work queue and exhausted its file descriptors.
 let solvedHeight = -1; let submitQueue = Promise.resolve(); let skipNoted = -1;
+// A block is worth more than anything else here: when the node does not answer (restarting, busy, slow) it is
+// kept in a file and offered again until the node does, for ten minutes. The miner is not kept waiting for it.
+const BLOCK_TRIES = 300, BLOCK_WAIT = 2000;
+async function submitBlock({ job, hex, hash, user, master, coinbase, block }) {
+  if (job.height <= solvedHeight) return;
+  let r, file = null;
+  for (let n = 1; ; n++) {
+    try { r = await rpc('submitblock', hex); if (r === 'duplicate' && file) r = null; /* an earlier try did arrive */ break; }
+    catch (e) {
+      if (!file) {
+        file = `${homedir()}/.datstr/block-${NETWORK.replace(/[^\w-]/g, '-')}-${job.height}-${hash}.hex`;
+        try { await mkdir(file.replace(/\/[^/]+$/, ''), { recursive: true }); await writeFile(file, hex); } catch (w) { log(`BLOCK ${hash}: cannot write ${file}: ${w.message}`); }
+        log(`BLOCK ${hash} height ${job.height}: ${e.message}; kept in ${file}, trying again`);
+      }
+      if (n >= BLOCK_TRIES || (e.code != null && e.code !== -28 && e.code !== -10)) return /* the node answered, and not that it is still starting */ log(`BLOCK ${hash} height ${job.height} NOT SUBMITTED after ${n} tries: submitblock the contents of ${file} by hand`);
+      await new Promise((res) => setTimeout(res, BLOCK_WAIT));
+    }
+  }
+  if (r === null) solvedHeight = Math.max(solvedHeight, job.height);
+  blocks.unshift({ height: job.height, hash, time: Math.floor(Date.now() / 1000), user, master, coinbase, commitment: block.commitment, value: job.template.coinbasevalue, txs: block.transactions.length, accepted: r === null, result: r });
+  if (blocks.length > 200) blocks.pop();
+  if (r === null) { stats.blocks++; log(`BLOCK ${hash} height ${job.height} accepted by the node, coinbase ${coinbase}, commitment ${block.commitment.slice(0, 16)}…`); await refresh(true); }
+  else log(`BLOCK ${hash} refused by the node: ${r}`);
+}
 const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['raw-log'], idleSeconds: Number(args['idle-seconds'] ?? 1800), difficulty: DIFF, vardiff: VARDIFF, log, maxClients: Number(args['max-clients'] ?? 1024),
   // a username that is a payable address makes the client its own identity, paid there (SPEC 7)
   onAuthorize: async (c, user) => { const addr = user.split('.')[0].trim(); const id = addr ? identityForAddress(addr) : null; if (id) c.identity = id; applyAssignment(c); },
@@ -242,7 +266,7 @@ const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['ra
   },
   onShare: async ({ job, fields, user, client, diff, target }) => {
   const v = job.variant(client), id = v.identity;
-  const sol = PROFILE.solve(v, fields); // the block this submit would make, and the hash it is judged by
+  const sol = PROFILE.solve(v, fields, job); // the block this submit would make, and the hash it is judged by
   const header = sol.header, d = { blockHash: sol.blockHash };
   const powBytes = sol.powBytes, hashBytes = hexToBytes(sol.blockHash);
   const cs = cstat(client);
@@ -274,13 +298,7 @@ const stratum = new StratumServer({ dialect: PROFILE.dialect, rawLog: !!args['ra
   if (isBlock && job.height > STOP) { log(`BLOCK ${d.blockHash} at height ${job.height} NOT submitted: above --stop-height ${STOP}`); return { ok: true }; }
   if (isBlock && (stale || job.height <= solvedHeight)) { if (skipNoted !== job.height) { skipNoted = job.height; log(`BLOCK ${d.blockHash} height ${job.height} not submitted: ${stale ? 'stale job' : 'height already solved'} (further ones for this height are dropped quietly)`); } return { ok: true }; }
   if (isBlock) {
-    const r = await (submitQueue = submitQueue.catch(() => {}).then(() => job.height <= solvedHeight ? undefined : rpc('submitblock', blockHex)));
-    if (r === undefined) return { ok: true };
-    if (r === null) solvedHeight = Math.max(solvedHeight, job.height);
-    blocks.unshift({ height: job.height, hash: d.blockHash, time: Math.floor(Date.now() / 1000), user, master: id.master, coinbase: sol.cbTxid, commitment: v.block.commitment, value: job.template.coinbasevalue, txs: v.block.transactions.length, accepted: r === null, result: r });
-    if (blocks.length > 200) blocks.pop();
-    if (r === null) { stats.blocks++; log(`BLOCK ${d.blockHash} height ${job.height} accepted by the node, coinbase ${sol.cbTxid}, commitment ${v.block.commitment.slice(0, 16)}…`); await refresh(true); }
-    else log(`BLOCK ${d.blockHash} refused by the node: ${r}`);
+    submitQueue = submitQueue.then(() => submitBlock({ job, hex: blockHex, hash: d.blockHash, user, master: id.master, coinbase: sol.cbTxid, block: v.block })).catch((e) => log(`BLOCK ${d.blockHash}: ${e.message}`));
   }
   return { ok: true };
 } });
