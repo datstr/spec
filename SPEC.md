@@ -87,7 +87,8 @@ Identity is a Nostr keypair, expressed as [`did:nostr:<hex pubkey>`](https://did
 
 A **miner descriptor** (kind 33401, addressable, signed by the master) carries one
 payout script per chain the miner participates in, and nothing else that affects
-accounting. A verifier pays a worker's shares to the payout script of the master
+accounting. It may state `minDifficulty`, the lowest share difficulty the master's machines
+accept, which the coordinator honours when it assigns one (section 8.4). A verifier pays a worker's shares to the payout script of the master
 that delegated it, as of the block being paid.
 
 A **delegation** (kind 33402, addressable by the worker pubkey, signed by the
@@ -246,6 +247,12 @@ appears in their shares. The worker key is derived, `taggedHash("datstr/worker",
 signs for itself carries the address's script. A username that is not an address mines as
 the gateway's own identity.
 
+A client that brings an address and a minimum difficulty (`d=<n>`, below) is a worker of its
+own, derived with `":min:" ‖ n` after the address and paid at the same address; its
+descriptor states `minDifficulty`. The coordinator assigns difficulty per master, so
+keeping the two apart means a large machine's minimum never becomes that of a small one at
+the same address, nor lets anyone raise it by connecting with somebody else's address.
+
 A client with a Nostr key of its own (a browser tab logged in with xlogin, say) can be its
 own master over stratum with two extra methods. `mining.datstr_worker` `[master, address]`
 answers `{ worker, consent, chain, payout }`: the worker pubkey the gateway derives for that
@@ -266,8 +273,10 @@ ratum's convention, and a difficulty's target is 2^224 divided by it, compared b
 against the display-order bytes of the proof-of-work hash. Every miner starts at the
 gateway's default, then vardiff moves it so a share arrives about every `vardiffTarget`
 seconds (10 by default) within `[vardiffMin, vardiffMax]`, by at most a factor of four per
-step. A miner pins its own with `d=<n>` in the password or after a comma in the username, or
-with `mining.suggest_difficulty`. A change is delivered as `mining.set_difficulty` followed
+step. A miner sets its own with `d=<n>` in the password or after a comma in the username:
+without a coordinator the connection is pinned there, with one it is the least the
+coordinator assigns. `mining.suggest_difficulty` pins a connection too, but only while no
+assignment covers it. A change is delivered as `mining.set_difficulty` followed
 by the current job re-sent under a new job id, so a job id names one difficulty and a share
 is judged at the difficulty its job was sent at. The clock behind vardiff stops while the
 gateway serves no work.
@@ -376,7 +385,10 @@ chains it may also carry the key material of section 10.
 The coordinator sends one for every master a gateway registers, at `startDifficulty` to
 begin with, and a new one whenever it moves that master's target: this is the pool's own
 vardiff, aiming at one credited share per `vardiffSeconds` for each master, bounded below
-by `minDifficulty`. The gateway sets the difficulty of every connection mining for that
+by `minDifficulty`. When the master's descriptor states a `minDifficulty`, no assignment is
+issued below it, unless a block takes less, and one in force that is lower is replaced as soon
+as the descriptor arrives. The minimum moves the assignment, which is fixed before the work;
+it never changes what a finished share weighs (section 8.2). The gateway sets the difficulty of every connection mining for that
 master to the assignment's and judges the work it forwards at the assignment's target;
 whatever it does with its machines below that is its own business, and a hash that meets
 the local target but not the assignment's is a local receipt only.
@@ -544,7 +556,7 @@ descriptor and the masters file are enough to recompute the window and the split
 what `audit/replay.mjs` and the audit page do.
 
 A miner descriptor, kind 33401, is tagged `["d", <master pubkey>]` and `["chain", id]` and its
-content is `{ chain, payout: { <chain id>: <scriptPubKey hex> } }`.
+content is `{ chain, payout: { <chain id>: <scriptPubKey hex> }, minDifficulty? }`.
 
 ### 11.1 Transport
 

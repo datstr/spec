@@ -1,0 +1,44 @@
+// A miner's minimum difficulty (d=) with a coordinator: it is stated in the miner's signed descriptor before
+// any work, the assignment that comes back is what is mined and named in the share, and it stays the miner's own.
+//   node gateway/test/minimum.mjs
+import http from 'node:http';
+import { standInNode, startGateway, miner, checker, sleep, until, ADDRESS } from './stand-in.mjs';
+import { SCHEMA } from '../lib/engine.mjs'; import { signEvent, verifyEvent, randomKey, content } from '../lib/nostr.mjs'; import { targetForDifficulty } from '../lib/target.mjs';
+const { attachWsServer } = await import(`${SCHEMA}/codec/ws.js`);
+const t = checker(), { is } = t, NET = 'btc:regtest', hex = (b) => Buffer.from(b).toString('hex');
+
+// a stand-in coordinator: assigns each master 0.00002, or its stated minimum; keeps the shares
+const KEY = randomKey(), masters = new Map(), assigned = new Map(), shares = []; let say = null, clock = Math.floor(Date.now() / 1000);
+const assign = (master, difficulty) => { const target = hex(targetForDifficulty(difficulty)), ev = signEvent(KEY, { kind: 23402, created_at: clock++, tags: [['p', master], ['chain', NET]], content: { chain: NET, master, target, difficulty, from: 0 } }); assigned.set(master, { id: ev.id, target }); say({ type: 'assignment', event: ev }); };
+const server = http.createServer((q, r) => r.end('{}')); await new Promise((r) => server.listen(0, '127.0.0.1', r));
+attachWsServer(server, (client) => { say = (o) => client.send(new TextEncoder().encode(JSON.stringify(o)));
+  client.onMessage((p) => { const m = JSON.parse(new TextDecoder().decode(p));
+    if (m.type === 'share') return shares.push(m.event);
+    if (!m.descriptor) return; const d = m.descriptor, c = content(d); masters.set(d.pubkey, { min: c.minDifficulty ?? null, payout: c.payout[NET], signed: verifyEvent(d) });
+    if (m.type === 'hello') { say({ type: 'welcome', pool: signEvent(KEY, { kind: 33400, tags: [], content: { chain: NET } }), split: null }); say({ type: 'split', event: signEvent(KEY, { kind: 23403, tags: [['chain', NET], ['h', '101']], content: { chain: NET, height: 101, outputs: [], window: {}, owed: [] } }) }); }
+    assign(d.pubkey, Math.max(c.minDifficulty ?? 0, 0.00002)); }); client.onClose(() => {}); });
+
+const node = await standInNode({ bits: '1d00ffff', target: '00000000ffff' + '00'.repeat(26) });
+const gw = await startGateway(node, ['--diff', '0.00001', '--vardiff-min', '0.00001', '--pool', `ws://127.0.0.1:${server.address().port}/ws`]);
+const withMin = (n) => [...masters].filter(([, m]) => m.min === n);
+
+const small = miner(gw.port); small.login(ADDRESS + '.small'); await until(() => small.diff === 0.00002);
+const rig = miner(gw.port); rig.login(ADDRESS + '.rig', 'd=0.0001'); await until(() => withMin(0.0001).length); await sleep(300);
+is('the minimum is in a descriptor signed before any work', [withMin(0.0001).length, withMin(0.0001)[0]?.[1].signed, shares.length], [1, true, 0]);
+is('the rig mines at it, the small miner at the same address as before', [rig.diff, small.diff], [0.0001, 0.00002]);
+is('the gateway\'s own floor is stated too', [...masters.values()].map((m) => m.min).sort(), [0.00001, 0.00001, 0.0001]);
+is('both are paid at that address', new Set([...masters.values()].map((m) => m.payout)).size, 1);
+
+const [master] = withMin(0.0001)[0]; rig.mine(10, assigned.get(master).target); await until(() => shares.length && rig.replies.has(10));
+is('its share names the assignment and exactly its target', [rig.replies.get(10)?.result, shares.length, content(shares[0] ?? {})?.assignment, content(shares[0] ?? {})?.target], [true, 1, assigned.get(master).id, assigned.get(master).target]);
+const jobs = rig.jobs.length; assign(master, 0.0004); await until(() => rig.diff === 0.0004);
+is('the pool can still raise it, and the job follows', [rig.diff, rig.jobs.length], [0.0004, jobs + 1]);
+rig.say({ id: 20, method: 'mining.suggest_difficulty', params: [0.00001] }); await until(() => rig.replies.has(20)); await sleep(100);
+is('a suggestion cannot move it off its assignment', rig.diff, 0.0004);
+const again = miner(gw.port); again.login(ADDRESS + '.rig2', 'd=0.0001'); await until(() => again.diff === 0.0004);
+is('a second rig with the same minimum shares the identity and its assignment', [again.diff, withMin(0.0001).length], [0.0004, 1]);
+const stranger = miner(gw.port); stranger.login(ADDRESS + '.x', 'd=0.5'); await until(() => stranger.diff === 0.5); await sleep(300);
+is('a stranger at the address with a huge minimum moves nobody else', [stranger.diff, rig.diff, small.diff], [0.5, 0.0004, 0.00002]);
+for (const [i, d] of ['d=0', 'd=-5', 'd=1e999', 'd=e', 'd=.'].entries()) { const o = miner(gw.port); o.login(`${ADDRESS}.o${i}`, d); await until(() => o.diff === 0.00002, 3000); is(`${d} is no minimum`, o.diff, 0.00002); o.s.destroy(); }
+is('the gateway is still there', gw.exited, false);
+gw.stop(); node.close(); server.close(); server.closeAllConnections(); process.exit(t.bad ? 1 : 0);
