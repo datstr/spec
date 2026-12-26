@@ -20,7 +20,7 @@ attachWsServer(server, (client) => { say = (o) => client.send(new TextEncoder().
     assign(d.pubkey, Math.max(c.minDifficulty ?? 0, 0.00002)); }); client.onClose(() => {}); });
 
 const node = await standInNode({ bits: '1d00ffff', target: '00000000ffff' + '00'.repeat(26) });
-const gw = await startGateway(node, ['--diff', '0.00001', '--vardiff-min', '0.00001', '--pool', `ws://127.0.0.1:${server.address().port}/ws`]);
+const gw = await startGateway(node, ['--repeat-job', 'off', '--diff', '0.00001', '--vardiff-min', '0.00001', '--pool', `ws://127.0.0.1:${server.address().port}/ws`]);
 const withMin = (n) => [...masters].filter(([, m]) => m.min === n);
 
 const small = miner(gw.port); small.login(ADDRESS + '.small'); await until(() => small.diff === 0.00002);

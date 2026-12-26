@@ -5,7 +5,7 @@ import { readdirSync } from 'node:fs'; import { join } from 'node:path';
 import { standInNode, startGateway, miner, checker, sleep, until, ADDRESS } from './stand-in.mjs';
 const t = checker(), { is } = t, submits = []; let down = 2; // submitblock fails this many times
 const node = await standInNode({ bits: '207fffff', target: '7fffff' + '00'.repeat(29), submit: (hex) => { submits.push(hex); if (down-- > 0) throw new Error('Work queue depth exceeded'); return null; } });
-const gw = await startGateway(node, ['--diff', '0.00001', '--vardiff', 'off', '--refresh', '1']);
+const gw = await startGateway(node, ['--repeat-job', 'off', '--diff', '0.00001', '--vardiff', 'off', '--refresh', '1']);
 
 const rude = miner(gw.port);
 for (const l of ['null', '7', '[]', '"x"', '{"id":1,"method":"mining.submit","params":{}}', '{"id":2,"method":"mining.configure","params":null}', '{"id":3,"method":"mining.subscribe","params":[{"toString":1}]}', '{"id":4,"method":"mining.authorize","params":[{"toString":1}]}', '{"id":5,"method":{"toString":1}}', '{"id":6,"method":"mining.submit","params":[null,null,null]}']) rude.say(l);
