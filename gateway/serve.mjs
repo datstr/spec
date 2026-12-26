@@ -188,6 +188,7 @@ async function onSplit(ev) {
   const w = c.window ?? {};
   const mine = w.from != null && w.to != null && ackedSeqs.some((q) => q >= w.from && q <= w.to);
   const paysMe = outs.some(([spk]) => spk === MASTER_PAYOUT);
+  if (outs.some((o) => !/^([0-9a-f]{2}){2,100}$/.test(o?.[0]))) { pool.splits.delete(c.height); return log(`pool: split for h${c.height} REFUSED: it pays something that is not a script; solo for this height`); }
   if (outs.length && mine && !paysMe) { pool.splits.delete(c.height); return log(`pool: split for h${c.height} REFUSED: my shares are in its window but it pays my master nothing; solo for this height`); }
   if (outs.length) {
     const known = await knownScripts();
@@ -203,8 +204,8 @@ function poolSend(obj) { if (pool.connected && pool.ws) pool.ws.send(JSON.string
 poolConnect();
 
 // job ids do not repeat across restarts: a proxy that maps our ids to its own keeps the old mapping for one it has
-// seen, and puts its rig back on a dead job. Eleven bits of the clock, then a count.
-let jobSeq = (Math.floor(Date.now() / 1000) & 0x7ff) * 2 ** 20, current = null, seen = new Set();
+// seen, and puts its rig back on a dead job. They count from the clock in seconds, which is ahead of any earlier run.
+let jobSeq = Math.floor(Date.now() / 1000) & 0x7fffffff, current = null, seen = new Set();
 const stats = { shares: 0, rejected: 0, blocks: 0, diff: 0, rejectedDiff: 0 };
 const started = Date.now();
 let VERSION = 'datstr-gateway/0.0.1';

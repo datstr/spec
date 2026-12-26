@@ -32,7 +32,7 @@ export function delegatedIdentity({ hash, gatewayKey, chain, descriptor, delegat
   if (delegation.pubkey !== descriptor.pubkey) throw new Error('descriptor and delegation must be signed by the same master');
   const master = descriptor.pubkey;
   const payout = (contentOf(descriptor)?.payout?.[chain] ?? '').toLowerCase();
-  if (!/^[0-9a-f]{4,}$/.test(payout)) throw new Error(`descriptor has no payout script for ${chain}`);
+  if (!/^([0-9a-f]{2}){2,100}$/.test(payout)) throw new Error(`descriptor has no payout script for ${chain}`);
   const w = workerForMaster({ hash, gatewayKey, chain, master });
   const dc = contentOf(delegation);
   if ((dc?.worker ?? '').toLowerCase() !== w.pubkey) throw new Error(`delegation names worker ${(dc?.worker ?? '').slice(0, 16)}…, this gateway derives ${w.pubkey.slice(0, 16)}… for that master`);
