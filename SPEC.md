@@ -149,7 +149,9 @@ section 14 is where a cohort says what it expects of its members.
 The coinbase is the gateway's, built to these rules so a verifier can check it:
 
 1. Height in the scriptSig per BIP34, then a 4-byte push the gateway may use as extra nonce
-   space (zero on the BLAKE2b chains, where the header carries the extranonce).
+   space (zero on the BLAKE2b chains, where the header carries the extranonce). Where the
+   chain enforces BIP 54, `nLockTime` is the height less one and the input's sequence is
+   not `0xffffffff`.
 2. Outputs in this order: the **split** outputs the current split message dictates
    (section 9), then the segwit commitment where the template requires one, then
    exactly one **datstr commitment** output, last.
@@ -327,6 +329,9 @@ named code otherwise:
 5. `stale`: `height` is at most the verifier's next height and within `staleDepth` of it,
    and the header's previous block is the block the verifier knows at `height - 1`.
 6. `coinbase-decode`, `coinbase-height`: the coinbase decodes and its BIP34 height is `height`.
+   `coinbase-locktime`: where the chain enforces BIP 54 at `height`, its `nLockTime` is
+   `height - 1` and its input's sequence is not `0xffffffff`; a coinbase
+   without these can never be in a block.
 7. `merkle`: the coinbase txid and `branches` reproduce the header's merkle root. On the
    BLAKE2b chains this also fixes H2 and so the `coinb1` the machine hashed.
 8. `commitment`: the last output is the datstr commitment for this worker, `parents` and
