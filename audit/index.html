@@ -98,9 +98,9 @@ async function replay(base, height) {
   const pool = JSON.parse(await get('pool.json')); const params = JSON.parse(pool.content);
   const { k, powOf, hash, nostr, split: S, merkle, target } = engine?.network === params.chain ? engine : (engine = { network: params.chain, ...(await loadEngine(params.chain)) });
   check('pool descriptor signed by the coordinator', nostr.verifyEvent(pool), `${pool.pubkey.slice(0, 16)}… · ${params.chain}`);
-  const masters = new Map(lines(await get('masters.jsonl')).map((m) => [m.pubkey, m]));
-  let goodDesc = 0; for (const m of masters.values()) if (nostr.verifyEvent(m.descriptor)) goodDesc++;
-  check('miner descriptors signed by their masters', goodDesc === masters.size, `${goodDesc} of ${masters.size}`);
+  const masters = lines(await get('masters.jsonl')), payout = (master, at) => S.payoutAt(masters, master, params.chain, at); // a master may have changed its address since
+  let goodDesc = 0; for (const m of masters) if (nostr.verifyEvent(m.descriptor)) goodDesc++;
+  check('miner descriptors signed by their masters', goodDesc === masters.length, `${goodDesc} of ${masters.length}`);
   let delegations = new Map(); try { delegations = new Map(lines(await get('delegations.jsonl')).map((d) => [d.worker, d])); } catch {}
   const delegationOk = (d) => nostr.verifyEvent(d.delegation) && d.delegation.pubkey === d.master && JSON.parse(d.delegation.content).worker === d.worker && nostr.verifyConsent(d.delegation);
   // SPEC 8.4: weights come from assignments the coordinator issued before the work
@@ -121,7 +121,7 @@ async function replay(base, height) {
   const ageNow = params.windowMaxAge ?? 0, ageThen = snap.maxAge ?? 0; // the descriptor is today's: a pool may have changed it since, which this page cannot tell from a false snapshot
   check('share age limit is the one the coordinator signed', ageNow === ageThen || null, ageNow === ageThen ? `${num(ageNow)} s` : `not checked: ${num(ageThen)} s in the snapshot, ${num(ageNow)} s in the descriptor today`);
   const r = S.computeSplit(win.shares, snap.tipValue, params, snap.owedBefore ?? {});
-  const outputs = r.outputs.map((o) => [o.script ?? masters.get(o.master)?.payout, o.value]).filter(([s]) => s);
+  const outputs = r.outputs.map((o) => [o.script ?? payout(o.master, snap.at), o.value]).filter(([s]) => s);
   const same = JSON.stringify(outputs) === JSON.stringify(snap.outputs);
   check('split recomputed equals the snapshot byte for byte', same, `${outputs.length} outputs · ${btc(snap.tipValue)}`);
   const total = snap.outputs.reduce((a, [, v]) => a + v, 0);
@@ -143,11 +143,11 @@ async function replay(base, height) {
         const last = coinbase.outputs.at(-1); res.commit = last.value !== 0 ? false : last.scriptPubKey === commitmentFor(ev.pubkey, ZERO, /^[0-9a-f]{64}$/.test(c.assignment ?? '') ? c.assignment : ZERO) ? (bound++, true) : !bound && last.scriptPubKey === commitmentFor(ev.pubkey, ZERO) ? (unbound++, null) : false;
         const hasW = coinbase.outputs.length >= 2 && coinbase.outputs.at(-2).scriptPubKey.startsWith('6a24aa21a9ed');
         const pays = coinbase.outputs.slice(0, coinbase.outputs.length - 1 - (hasW ? 1 : 0));
-        if (c.split === 'solo') res.split = pays.length === 1 && pays[0].scriptPubKey === masters.get(s.master)?.payout;
+        if (c.split === 'solo') res.split = pays.length === 1 && pays[0].scriptPubKey === payout(s.master, s.at);
         else {
           let sp = splitsSeen.get(c.split);
           if (!sp) { try { const sn = JSON.parse(await get(`snapshots/${c.height}.json`)); sp = sn.split === c.split ? sn : null; } catch { sp = null; } splitsSeen.set(c.split, sp); }
-          if (!sp) res.split = null; else if (!sp.outputs.length) res.split = pays.length === 1 && pays[0].scriptPubKey === masters.get(s.master)?.payout; else { const V = pays.reduce((a, o) => a + o.value, 0); const want = S.scaleSplit(sp.outputs, V); res.split = pays.length === want.length && pays.every((o, i) => o.scriptPubKey === want[i][0] && o.value === want[i][1]); }
+          if (!sp) res.split = null; else if (!sp.outputs.length) res.split = pays.length === 1 && pays[0].scriptPubKey === payout(s.master, sp.at); else { const V = pays.reduce((a, o) => a + o.value, 0); const want = S.scaleSplit(sp.outputs, V); res.split = pays.length === want.length && pays.every((o, i) => o.scriptPubKey === want[i][0] && o.value === want[i][1]); }
         }
       }
       if (header) { const d = powOf(header); res.pow = target.meets(hash.hexToBytes(d.pow), hash.hexToBytes(c.target)) && d.blockHash === s.hash; }
@@ -163,7 +163,7 @@ async function replay(base, height) {
   else check(`block ${height}`, null, 'no block record at this height');
   const verdict = checks.every(([, ok]) => ok !== false);
   $('verdict').textContent = verdict ? 'MATCH' : 'DIFFER'; $('verdict').className = 'chain ' + (verdict ? 'good' : 'bad');
-  $('hero').innerHTML = [tile('Snapshot', num(height), `${num(snap.sharesUpTo)} shares credited at issue`), tile('Window', num(win.shares.length) + ' shares', `weight ${num(win.weight, 4)} of ${num(snap.need, 4)}`), tile('Masters paid', num(outputs.length), `of ${num(masters.size)} known`), tile('Template value', btc(snap.tipValue), block ? 'block found at this height' : 'no block at this height')].join('');
+  $('hero').innerHTML = [tile('Snapshot', num(height), `${num(snap.sharesUpTo)} shares credited at issue`), tile('Window', num(win.shares.length) + ' shares', `weight ${num(win.weight, 4)} of ${num(snap.need, 4)}`), tile('Masters paid', num(outputs.length), `of ${num(new Set(masters.map((m) => m.pubkey)).size)} known`), tile('Template value', btc(snap.tipValue), block ? 'block found at this height' : 'no block at this height')].join('');
   $('updated').textContent = 'replayed ' + new Date().toLocaleTimeString();
 }
 function renderChecks(checks) { document.querySelector('#checks tbody').innerHTML = checks.map(([n, ok, d]) => `<tr><td class="v">${mark(ok)}</td><td>${esc(n)}</td><td class="motd">${esc(d)}</td></tr>`).join(''); }

@@ -7,7 +7,7 @@
 //   node audit/replay.mjs --data <coordinator data dir> --height <h>
 //   node audit/replay.mjs --url http://127.0.0.1:3400 --height <h>
 import { readFile } from 'node:fs/promises';
-import { computeSplit, windowOf, difficultyOf } from '../gateway/lib/split.mjs';
+import { computeSplit, windowOf, difficultyOf, payoutAt } from '../gateway/lib/split.mjs';
 import { shareCommitment } from '../gateway/lib/block.mjs';
 import { verifyEvent, verifyConsent, content as contentOf } from '../gateway/lib/nostr.mjs';
 
@@ -16,7 +16,7 @@ const get = async (p) => args.url ? (await fetch(`${args.url.replace(/\/$/, '')}
 const lines = (t) => t.split('\n').filter(Boolean).map((l) => JSON.parse(l));
 const H = Number(args.height);
 const pool = JSON.parse(await get('pool.json')); const params = JSON.parse(pool.content);
-const masters = new Map(lines(await get('masters.jsonl')).map((m) => [m.pubkey, m]));
+const masters = lines(await get('masters.jsonl')).filter((m) => verifyEvent(m.descriptor));
 let delegations = new Map(); try { delegations = new Map(lines(await get('delegations.jsonl')).filter((d) => verifyEvent(d.delegation) && verifyConsent(d.delegation)).map((d) => [d.worker, d])); } catch {}
 const signerOk = (ev, s) => ev.pubkey === s.master || delegations.get(ev.pubkey)?.master === s.master;
 // SPEC 8.4: a share's weight is the difficulty of the assignment it names, issued to its master and in force at its height
@@ -31,7 +31,7 @@ const snap = JSON.parse(await get(`snapshots/${H}.json`));
 const upTo = shares.slice(0, snap.sharesUpTo);
 const win = windowOf(upTo, snap.need, { maxAge: snap.maxAge ?? 0, now: snap.at ?? null }); // 9.1: the window as the snapshot saw it
 const r = computeSplit(win.shares, snap.tipValue, params, snap.owedBefore ?? {});
-const outputs = r.outputs.map((o) => [o.script ?? masters.get(o.master)?.payout, o.value]).filter(([s]) => s);
+const outputs = r.outputs.map((o) => [o.script ?? payoutAt(masters, o.master, params.chain, snap.at), o.value]).filter(([s]) => s);
 const same = JSON.stringify(outputs) === JSON.stringify(snap.outputs) && win.weight === snap.window.weight && JSON.stringify(win.shares.map((s) => s.id)) === JSON.stringify(snap.window.shares);
 // SPEC 6.1: the coinbase's last output names the worker and the assignment. Ledgers from before the assignment was
 // bound start with shares that name the worker alone; they are counted, and none may follow one that is bound.
