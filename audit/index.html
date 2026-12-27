@@ -60,13 +60,12 @@
   <div style="overflow-x:auto"><table id="shares"><thead><tr><th class="num">Seq</th><th>Share</th><th>Master</th><th class="num">Height</th><th class="num">Weight</th><th>Sig</th><th>Header</th><th>Merkle</th><th>Commit</th><th>Split</th><th>PoW</th><th>Assign</th></tr></thead><tbody></tbody></table></div>
 </section>
 
-<footer>Engine: <code>bitcoin-desktop/schema@v0.0.25</code> from jsDelivr with the <code>knots-blake2b</code> overlay; split: <code>gateway/lib/split.mjs</code> from this repository. Not checked here: that the previous block of each share is on the chain, which needs a node. Everything else in SPEC.md 8.1 is.</footer>
+<footer>Engine: <code>bitcoin-desktop/schema</code> from jsDelivr, with the rules of the coordinator's chain; the split and the rest: <code>gateway/lib/</code> from this repository, the code a gateway runs. Not checked here: that the previous block of each share is on the chain, which needs a node. Everything else in SPEC.md 8.1 is.</footer>
 
 <script type="module">
-const CDN = 'https://cdn.jsdelivr.net/gh/bitcoin-desktop/schema@v0.0.25';
-// the split function: from this repository when the page is served from it, else from the coordinator itself
+// the spec's own code, the same files a gateway runs: beside this page, or from datstr.com when a coordinator serves the page
+const lib = (f) => import(new URL(`../gateway/lib/${f}.mjs`, location.href).href).catch(() => import(`https://datstr.com/spec/gateway/lib/${f}.mjs`));
 const onSite = location.host.endsWith('datstr.com') || location.protocol === 'file:';
-const splitLibFor = (base) => onSite ? new URL('../gateway/lib/split.mjs', import.meta.url).href : `${base}/gateway/lib/split.mjs`;
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const num = (n, d) => n == null ? '-' : Number(n).toLocaleString(undefined, d != null ? { maximumFractionDigits: d } : {});
@@ -80,22 +79,11 @@ $('api').value = q.get('api') ?? (onSite ? 'http://127.0.0.1:5444/datstr' : loca
 $('height').value = q.get('height') ?? '';
 
 let engine;
-async function loadEngine(network, base) {
-  const [{ createKernel }, { knotsBlake2b }, pow, hash, nostr, split, secp] = await Promise.all([
-    import(`${CDN}/codec/kernel.js`), import(`${CDN}/codec/overlays/knots-blake2b.js`), import(`${CDN}/codec/pow/knots-header-v2.js`), import(`${CDN}/codec/hash.js`), import(`${CDN}/codec/nostr.js`), import(splitLibFor(base)), import(`${CDN}/codec/secp256k1.js`)]);
-  // SPEC 4: a delegation binds a worker only with the worker's consent, BIP-340 over taggedHash("datstr/delegation", master ‖ worker)
-  const consentOk = (g) => { try { const c = JSON.parse(g.content), w = (c.worker ?? '').toLowerCase(); return /^[0-9a-f]{64}$/.test(w) && !!secp.verifySchnorr(hash.taggedHash('datstr/delegation', hash.hexToBytes(g.pubkey + w)), hash.hexToBytes(c.consent ?? ''), hash.hexToBytes(w)); } catch { return false; } };
-  const j = async (p) => (await fetch(`${CDN}/${p}`)).json();
-  const overlays = [knotsBlake2b(await j('schema/overlays/knots-blake2b.jsonld'))];
-  if (network === 'btc:regtest-blake2b') overlays.push({ graph: { '@graph': [{ '@id': 'btc:regtest-blake2b', '@type': 'btc:NetworkParams', extends: 'btc:regtest', label: 'regtest-blake2b', name: 'regtest-blake2b', powHash: 'knots:blake2b-v2', structVariants: { 'btc:BlockHeader': [{ when: { field: 'version', bit: 31 }, struct: 'knots:BlockHeaderV2' }] }, blake2bHeight: 0, rdtsExpiryTime: 4102444800 }] } });
-  const k = createKernel({ core: await j('schema/core.jsonld'), proof: await j('schema/proof.jsonld'), script: await j('schema/script.jsonld'), chain: await j('schema/chain.jsonld'), validate: await j('schema/validate.jsonld'), network, overlays });
-  $('engine').textContent = `engine v0.0.25 · ${network}`;
-  return { k, pow, hash, nostr, split };
+async function loadEngine(network) { // the chain's rules, its proof of work included, come from its parameters
+  const [E, nostr, split, merkle, target] = await Promise.all(['engine', 'nostr', 'split', 'merkle', 'target'].map(lib));
+  $('engine').textContent = `engine ${E.SCHEMA.split('@').pop()} · ${network}`;
+  return { ...(await E.loadEngine({ network })), nostr, split, merkle, target };
 }
-const rev = (h, hash) => hash.bytesToHex(hash.hexToBytes(h).reverse());
-const pair = (a, b, hash) => rev(hash.bytesToHex(hash.dsha256(new Uint8Array([...hash.hexToBytes(rev(a, hash)), ...hash.hexToBytes(rev(b, hash))]))), hash);
-const rootFrom = (cb, branches, hash) => branches.reduce((h, b) => pair(h, b, hash), cb);
-const meets = (a, t) => { for (let i = 0; i < 32; i++) { if (a[i] < t[i]) return true; if (a[i] > t[i]) return false; } return true; };
 
 async function replay(base, height) {
   const checks = [], rows = [];
@@ -106,13 +94,13 @@ async function replay(base, height) {
   const stats = JSON.parse(await get('stats.json'));
   if (!height) height = stats.blocks?.[0]?.height ?? stats.tip?.height; $('height').value = height;
   const pool = JSON.parse(await get('pool.json')); const params = JSON.parse(pool.content);
-  const { k, pow, hash, nostr, split: S } = engine?.network === params.chain ? engine : (engine = { network: params.chain, ...(await loadEngine(params.chain, base)) });
-  check('pool descriptor signed by the coordinator', nostr.verifyNostrEvent(pool), `${pool.pubkey.slice(0, 16)}… · ${params.chain}`);
+  const { k, powOf, hash, nostr, split: S, merkle, target } = engine?.network === params.chain ? engine : (engine = { network: params.chain, ...(await loadEngine(params.chain)) });
+  check('pool descriptor signed by the coordinator', nostr.verifyEvent(pool), `${pool.pubkey.slice(0, 16)}… · ${params.chain}`);
   const masters = new Map(lines(await get('masters.jsonl')).map((m) => [m.pubkey, m]));
-  let goodDesc = 0; for (const m of masters.values()) if (nostr.verifyNostrEvent(m.descriptor)) goodDesc++;
+  let goodDesc = 0; for (const m of masters.values()) if (nostr.verifyEvent(m.descriptor)) goodDesc++;
   check('miner descriptors signed by their masters', goodDesc === masters.size, `${goodDesc} of ${masters.size}`);
   let delegations = new Map(); try { delegations = new Map(lines(await get('delegations.jsonl')).map((d) => [d.worker, d])); } catch {}
-  const delegationOk = (d) => nostr.verifyNostrEvent(d.delegation) && d.delegation.pubkey === d.master && JSON.parse(d.delegation.content).worker === d.worker && consentOk(d.delegation);
+  const delegationOk = (d) => nostr.verifyEvent(d.delegation) && d.delegation.pubkey === d.master && JSON.parse(d.delegation.content).worker === d.worker && nostr.verifyConsent(d.delegation);
   // SPEC 8.4: weights come from assignments the coordinator issued before the work
   const assignments = new Map();
   try { for (const a of lines(await get('assignments.jsonl'))) assignments.set(a.id, a); } catch {}
@@ -126,7 +114,7 @@ async function replay(base, height) {
   const snap = JSON.parse(await get(`snapshots/${height}.json`));
   check(`snapshot ${height} loaded`, true, `split ${snap.split.slice(0, 12)}… · ${snap.sharesUpTo} shares credited at issue · need ${num(snap.need, 4)}`);
   const upTo = shares.slice(0, snap.sharesUpTo);
-  const win = S.windowOf(upTo, snap.need);
+  const win = S.windowOf(upTo, snap.need, { maxAge: snap.maxAge ?? 0, now: snap.at ?? null }); // 9.1: the window as the snapshot saw it
   check('window recomputed from the shares file', win.weight === snap.window.weight && JSON.stringify(win.shares.map((s) => s.id)) === JSON.stringify(snap.window.shares), `${win.shares.length} shares, weight ${num(win.weight, 4)} (snapshot ${num(snap.window.weight, 4)})`);
   const r = S.computeSplit(win.shares, snap.tipValue, params, snap.owedBefore ?? {});
   const outputs = r.outputs.map((o) => [o.script ?? masters.get(o.master)?.payout, o.value]).filter(([s]) => s);
@@ -142,11 +130,11 @@ async function replay(base, height) {
   for (const s of win.shares) {
     const res = { sig: null, header: null, merkle: null, commit: null, split: null, pow: null, assign: null };
     let ev, c;
-    try { ev = JSON.parse(await get(`shares/${s.id}.json`)); res.sig = nostr.verifyNostrEvent(ev) && signerOk(ev, s); c = JSON.parse(ev.content); } catch { res.sig = false; }
+    try { ev = JSON.parse(await get(`shares/${s.id}.json`)); res.sig = nostr.verifyEvent(ev) && signerOk(ev, s); c = JSON.parse(ev.content); } catch { res.sig = false; }
     if (c) {
       let header, coinbase;
-      try { header = k.codec.decode('BlockHeader', c.header); res.header = header.height === c.height && c.height === s.height; } catch { res.header = false; }
-      try { coinbase = k.codec.decode('Transaction', c.coinbase); res.merkle = header && rootFrom(k.codec.txid(coinbase), c.branches ?? [], hash) === header.merkleRoot && k.blocks.bip34Height(coinbase) === c.height; } catch { res.merkle = false; }
+      try { header = k.codec.decode('BlockHeader', c.header); res.header = (header.height ?? c.height) === c.height && c.height === s.height; /* a header without a height: the coinbase's is checked with the merkle root */ } catch { res.header = false; }
+      try { coinbase = k.codec.decode('Transaction', c.coinbase); res.merkle = header && merkle.rootFromBranches(k.codec.txid(coinbase), c.branches ?? []) === header.merkleRoot && k.blocks.bip34Height(coinbase) === c.height; } catch { res.merkle = false; }
       if (coinbase) {
         const last = coinbase.outputs.at(-1); res.commit = last.value !== 0 ? false : last.scriptPubKey === commitmentFor(ev.pubkey, ZERO, /^[0-9a-f]{64}$/.test(c.assignment ?? '') ? c.assignment : ZERO) ? (bound++, true) : !bound && last.scriptPubKey === commitmentFor(ev.pubkey, ZERO) ? (unbound++, null) : false;
         const hasW = coinbase.outputs.length >= 2 && coinbase.outputs.at(-2).scriptPubKey.startsWith('6a24aa21a9ed');
@@ -158,7 +146,7 @@ async function replay(base, height) {
           if (!sp) res.split = null; else if (!sp.outputs.length) res.split = pays.length === 1 && pays[0].scriptPubKey === masters.get(s.master)?.payout; else { const V = pays.reduce((a, o) => a + o.value, 0); const want = S.scaleSplit(sp.outputs, V); res.split = pays.length === want.length && pays.every((o, i) => o.scriptPubKey === want[i][0] && o.value === want[i][1]); }
         }
       }
-      if (header) { const d = pow.hashHeaderV2Detailed(header); res.pow = meets(hash.hexToBytes(d.blake2b2), hash.hexToBytes(c.target)) && d.blockHash === s.hash; }
+      if (header) { const d = powOf(header); res.pow = target.meets(hash.hexToBytes(d.pow), hash.hexToBytes(c.target)) && d.blockHash === s.hash; }
       res.assign = assignmentOk(ev, c, s);
     }
     if (Object.values(res).some((v) => v === false)) allGood = false;
