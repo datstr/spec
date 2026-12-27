@@ -64,7 +64,9 @@
 
 <script type="module">
 // the spec's own code, the same files a gateway runs: beside this page, or from datstr.com when a coordinator serves the page
-const lib = (f) => import(new URL(`../gateway/lib/${f}.mjs`, location.href).href).catch(() => import(`https://datstr.com/spec/gateway/lib/${f}.mjs`));
+const beside = new URL('../gateway/lib/', location.href).href;
+const LIB = await import(`${beside}engine.mjs`).then(() => beside, () => 'https://datstr.com/spec/gateway/lib/'); // all of it from one place, never two versions mixed
+const lib = (f) => import(`${LIB}${f}.mjs`);
 const onSite = location.host.endsWith('datstr.com') || location.protocol === 'file:';
 const $ = (id) => document.getElementById(id);
 const esc = (s) => String(s == null ? '' : s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
@@ -116,6 +118,8 @@ async function replay(base, height) {
   const upTo = shares.slice(0, snap.sharesUpTo);
   const win = S.windowOf(upTo, snap.need, { maxAge: snap.maxAge ?? 0, now: snap.at ?? null }); // 9.1: the window as the snapshot saw it
   check('window recomputed from the shares file', win.weight === snap.window.weight && JSON.stringify(win.shares.map((s) => s.id)) === JSON.stringify(snap.window.shares), `${win.shares.length} shares, weight ${num(win.weight, 4)} (snapshot ${num(snap.window.weight, 4)})`);
+  const ageNow = params.windowMaxAge ?? 0, ageThen = snap.maxAge ?? 0; // the descriptor is today's: a pool may have changed it since, which this page cannot tell from a false snapshot
+  check('share age limit is the one the coordinator signed', ageNow === ageThen || null, ageNow === ageThen ? `${num(ageNow)} s` : `not checked: ${num(ageThen)} s in the snapshot, ${num(ageNow)} s in the descriptor today`);
   const r = S.computeSplit(win.shares, snap.tipValue, params, snap.owedBefore ?? {});
   const outputs = r.outputs.map((o) => [o.script ?? masters.get(o.master)?.payout, o.value]).filter(([s]) => s);
   const same = JSON.stringify(outputs) === JSON.stringify(snap.outputs);
@@ -162,7 +166,7 @@ async function replay(base, height) {
   $('hero').innerHTML = [tile('Snapshot', num(height), `${num(snap.sharesUpTo)} shares credited at issue`), tile('Window', num(win.shares.length) + ' shares', `weight ${num(win.weight, 4)} of ${num(snap.need, 4)}`), tile('Masters paid', num(outputs.length), `of ${num(masters.size)} known`), tile('Template value', btc(snap.tipValue), block ? 'block found at this height' : 'no block at this height')].join('');
   $('updated').textContent = 'replayed ' + new Date().toLocaleTimeString();
 }
-function renderChecks(checks) { document.querySelector('#checks tbody').innerHTML = checks.map(([n, ok, d]) => `<tr><td class="v">${mark(ok)}</td><td>${esc(n)}</td><td class="motd">${d ?? ''}</td></tr>`).join(''); }
+function renderChecks(checks) { document.querySelector('#checks tbody').innerHTML = checks.map(([n, ok, d]) => `<tr><td class="v">${mark(ok)}</td><td>${esc(n)}</td><td class="motd">${esc(d)}</td></tr>`).join(''); }
 $('form').onsubmit = async (e) => {
   e.preventDefault(); const base = $('api').value.replace(/\/$/, ''), h = Number($('height').value) || null;
   $('hint').textContent = ''; document.querySelector('#shares tbody').innerHTML = ''; document.querySelector('#split tbody').innerHTML = '';
