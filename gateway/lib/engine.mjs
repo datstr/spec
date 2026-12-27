@@ -1,9 +1,8 @@
 // The schema engine (bitcoin-desktop/schema) with the knots-blake2b overlay, plus a regtest
 // BLAKE2b network for local runs, where the fork height is whatever the node was started with.
-import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-
-export const SCHEMA = process.env.SCHEMA ?? `${homedir()}/bitcoin-desktop/schema`;
+// In Node from a local checkout, in a browser (the audit page) from jsDelivr.
+const isNode = typeof process !== 'undefined' && !!process.versions?.node;
+export const SCHEMA = isNode ? process.env.SCHEMA ?? `${(await import('node:os')).homedir()}/bitcoin-desktop/schema` : 'https://cdn.jsdelivr.net/gh/bitcoin-desktop/schema@v0.0.27';
 
 export async function loadEngine({ network, activationHeight = 0, headline = '' } = {}) {
   const { createKernel } = await import(`${SCHEMA}/codec/kernel.js`);
@@ -11,7 +10,7 @@ export async function loadEngine({ network, activationHeight = 0, headline = '' 
   const pow = await import(`${SCHEMA}/codec/pow/knots-header-v2.js`);
   const hash = await import(`${SCHEMA}/codec/hash.js`);
   const script = await import(`${SCHEMA}/codec/script.js`);
-  const load = async (p) => JSON.parse(await readFile(`${SCHEMA}/${p}`, 'utf8'));
+  const load = async (p) => isNode ? JSON.parse(await (await import('node:fs/promises')).readFile(`${SCHEMA}/${p}`, 'utf8')) : (await fetch(`${SCHEMA}/${p}`)).json();
   // an overlay is loaded only for the networks it defines (or extends locally, as regtest-blake2b below): its
   // rules would otherwise apply to every chain, and a plain SHA256d header fails them
   const knotsGraph = await load('schema/overlays/knots-blake2b.jsonld');
@@ -38,5 +37,10 @@ export async function loadEngine({ network, activationHeight = 0, headline = '' 
     core: await load('schema/core.jsonld'), proof: await load('schema/proof.jsonld'), script: await load('schema/script.jsonld'),
     chain: await load('schema/chain.jsonld'), validate: await load('schema/validate.jsonld'), network, overlays,
   });
-  return { k, pow, hash, script };
+  // a header's own hashes, by the proof of work its chain's parameters name: a masked v2 header has a block id apart
+  // from the hash that is judged, elsewhere they are one
+  const powOf = k.params.powHash === pow.POW_HASH_NAME
+    ? (h) => { const d = pow.hashHeaderV2Detailed(h); return { blockHash: d.blockHash, pow: d.blake2b2 }; }
+    : (h) => { const b = k.codec.blockHash(h); return { blockHash: b, pow: b }; };
+  return { k, pow, powOf, hash, script };
 }
