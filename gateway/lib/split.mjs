@@ -60,3 +60,12 @@ export function scaleSplit(outputs, V) {
   scaled[0][1] += V - scaled.reduce((a, [, v]) => a + v, 0);
   return scaled;
 }
+
+// For an audit: the script a master was paid at when a split was issued, from the lines of masters.jsonl, which keep
+// every descriptor it has signed. The newest one signed by `at` counts, and what it says, not the coordinator's copy.
+export function payoutAt(records, master, chain, at) {
+  const own = records.filter((r) => r.pubkey === master && r.descriptor.pubkey === master && r.descriptor.created_at <= (at ?? Infinity));
+  if (!own.length) return undefined;
+  const p = JSON.parse(own.reduce((a, b) => (b.descriptor.created_at > a.descriptor.created_at ? b : a)).descriptor.content).payout;
+  return (p?.[chain] ?? p)?.toLowerCase?.();
+}
